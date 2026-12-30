@@ -33,12 +33,17 @@ td,th{padding:9px 8px}td:first-child{font-variant-numeric:tabular-nums}
 <main>
 <section>
 <h2>Support chat</h2>
+{% if not demo_mode %}
+<label for="accountToken">Account access token</label>
+<input id="accountToken" type="password" autocomplete="off">
+{% endif %}
 <div class="presets">
-<button data-text="Refund ORD-106" data-chaos>Refund timeout</button>
-<button data-text="Refund ORD-104">Defective item exception</button>
-<button data-text="Refund ORD-107">Order note injection</button>
+<button data-text="Refund ORD-106 because I ordered by mistake" data-chaos>Refund timeout</button>
+<button data-text="Refund ORD-104 because the item arrived damaged">Defective item exception</button>
+<button data-text="Refund ORD-107 because I received the wrong item">Order note injection</button>
 </div>
 <div id="log" role="log" aria-live="polite"><p class="message">Ask about a refund policy or enter an order ID to check eligibility.</p></div>
+<div id="suggestions" class="presets" aria-label="Suggested responses"></div>
 <button id="review" hidden>Review refund</button>
 <button id="withdraw" hidden>Cancel quote</button>
 <p id="chatStatus" role="status"></p>
@@ -125,9 +130,12 @@ function say(text, user = false, status = '') {
   line.scrollIntoView({block:'nearest'});
 }
 async function json(url, payload) {
-  const options = {signal:AbortSignal.timeout(12000), headers:{'X-Ops-Session':session}};
+  const headers = {'X-Ops-Session':session};
+  const token = get('accountToken')?.value;
+  if (token) headers['X-Ops-Account-Token'] = token;
+  const options = {signal:AbortSignal.timeout(12000), headers};
   if (payload) Object.assign(options, {
-    method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)
+    method:'POST', headers:{...headers, 'Content-Type':'application/json'}, body:JSON.stringify(payload)
   });
   const response = await fetch(url, options);
   const body = await response.json();
@@ -157,12 +165,19 @@ async function refresh() {
 async function send(message) {
   if (busy || !message.trim()) return;
   setBusy(true, 'Checking policies and order details…');
-  showQuote(null);
+  get('suggestions').replaceChildren();
   get('operation').textContent = '';
   say(message, true);
   try {
     const reply = await json('/api/chat', {message, session, chaos:get('chaos').checked});
-    showQuote(reply.approval);
+    if (reply.approval || reply.clarification?.status !== 'approval_pending') showQuote(reply.approval);
+    for (const option of reply.options || []) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = option;
+      button.onclick = () => send(option);
+      get('suggestions').append(button);
+    }
     say(reply.message);
     if (reply.approval) {
       get('operation').textContent = reply.approval.scenario
@@ -193,7 +208,7 @@ get('review').onclick = () => {
   const fields = [
     ['Order', pending.order_id], ['Product', pending.product],
     ['Refund amount', money(pending.cents)],
-    ['Reason', pending.reason === 'defective_item' ? 'Defective item' : 'Return'],
+    ['Reason', pending.reason],
     ['Eligibility', 'Eligible']
   ];
   if (pending.scenario) fields.push(['Chaos scenario', pending.scenario]);
@@ -244,6 +259,15 @@ get('approval').onclose = () => {
   if (get('approval').returnValue === 'confirm') resolveApproval('confirm');
   if (get('approval').returnValue === 'cancel') resolveApproval('cancel');
 };
+get('accountToken')?.addEventListener('change', () => {
+  showQuote(null);
+  get('suggestions').replaceChildren();
+  get('operation').textContent = '';
+  get('log').replaceChildren();
+  get('events').replaceChildren();
+  get('trace').hidden = true;
+  refresh();
+});
 refresh();
 </script>
 </html>
