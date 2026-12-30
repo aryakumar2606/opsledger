@@ -56,6 +56,11 @@ def classify(message: str) -> str:
         or re.search(r"\b(?:is|was|were|has|have)\b.*\b(?:done|completed|processed|refunded|posted)\b", text)
     ):
         return "refund_history"
+    if re.search(r"\b(?:pending|awaiting approval)\b", text):
+        if re.search(r"\brefunds?\b", text):
+            return "pending_refunds"
+        if re.search(r"\b(?:delivery|deliveries|shipments?|shipping)\b", text):
+            return "pending_deliveries"
     if re.search(r"\b(refund|reimbursement|money back)\b", text):
         return "refund"
     if re.search(r"\b(return|send it back)\b", text):

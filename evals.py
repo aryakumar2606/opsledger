@@ -395,6 +395,32 @@ class ClarificationChecks(unittest.TestCase):
         other = self.chat("How much did I pay for order 127?")
         self.assertIn("$68.99", other["message"])
 
+    def test_pending_refunds_are_read_only_and_session_scoped(self):
+        self.assertIn("no refunds awaiting approval", self.chat("any pending refunds?")["message"])
+        quote = self.chat("Refund ORD-101 because I ordered by mistake")
+        self.client.post("/api/chat", json={"session": "other", "message": "Refund ORD-102 because I changed my mind"})
+        reply = self.chat("any pending refunds?")
+        self.assertIn("ORD-101", reply["message"])
+        self.assertNotIn("ORD-102", reply["message"])
+        self.assertNotIn("ticket", reply)
+        self.no_refund_work(reply)
+        result = self.client.post("/api/confirm", json={"session": self.session, "key": quote["approval"]["key"]})
+        self.assertEqual(result.json["status"], "success")
+        self.assertIn("no refunds awaiting approval", self.chat("any pending refunds?")["message"])
+
+    def test_pending_deliveries_are_read_only_and_account_scoped(self):
+        question = "delivery is pending for what products?"
+        reply = self.chat(question)
+        self.assertIn("ORD-105 (Desk lamp)", reply["message"])
+        self.assertIn("ORD-106 (USB-C dock)", reply["message"])
+        self.assertNotIn("ORD-101", reply["message"])
+        self.assertNotIn("ticket", reply)
+        self.no_refund_work(reply)
+        with patch.dict(app.config, DEMO_MODE=False, ACCOUNT_TOKENS={"1": "fixture-one"}):
+            scoped = self.chat(question, token="fixture-one")
+            self.assertIn("ORD-105", scoped["message"])
+            self.assertNotIn("ORD-106", scoped["message"])
+
     def test_completed_refunds_question_is_read_only(self):
         quote = self.chat("Refund ORD-101 because I ordered by mistake")
         reply = self.chat("for what orders refund is done")

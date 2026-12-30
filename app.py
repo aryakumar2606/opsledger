@@ -431,6 +431,42 @@ def respond(message: str, session_id: str, chaos: bool, trace: dict, account: in
             if not ids:
                 return ask("What’s the new order ID?", "order_id")
 
+        if intent in {"pending_refunds", "pending_deliveries"}:
+            if account is None:
+                return save("I can't verify the account for this request.")
+            if len(ids) > 1:
+                return save("Please send one order ID, or ask for the full list.")
+            requested = ids[0] if ids else None
+            if requested and lookup_order(db, requested, account) is None:
+                return save("I couldn't verify that order for this account.")
+            started = time.perf_counter()
+            if intent == "pending_refunds":
+                label = "Refunds awaiting approval"
+                empty = "There are no refunds awaiting approval in this chat."
+                rows = db.execute("""SELECT DISTINCT o.id, o.product FROM approvals a
+                                     JOIN orders o ON o.id=a.order_id
+                                     WHERE a.session_id=? AND a.status='pending' AND a.expires>?
+                                       AND (?=0 OR o.account_id=?) AND (? IS NULL OR o.id=?)
+                                       AND NOT EXISTS (SELECT 1 FROM refunds r WHERE r.order_id=o.id)
+                                     ORDER BY o.id""",
+                                  (session_id, time.time(), account, account, requested, requested)).fetchall()
+            else:
+                label = "Deliveries pending"
+                empty = "There are no pending deliveries for this account."
+                rows = db.execute("""SELECT o.id, o.product FROM shipments s
+                                     JOIN orders o ON o.id=s.order_id
+                                     WHERE s.status='pending'
+                                       AND (?=0 OR o.account_id=?) AND (? IS NULL OR o.id=?)
+                                     ORDER BY o.id""",
+                                  (account, account, requested, requested)).fetchall()
+            trace["request"] = label
+            trace["tools"].append({"tool": f"list_{intent}", "input": {"order_id": requested},
+                                   "output": {"count": len(rows)}, "elapsed_ms": elapsed_ms(started)})
+            if not rows:
+                return save(f"No matching records for {requested}." if requested else empty)
+            matches = "; ".join(f"{row['id']} ({row['product']})" for row in rows)
+            return save(f"{label}: {matches}.")
+
         if intent == "refund_history":
             if account is None:
                 return save("I can't verify the account for this refund history request.")
