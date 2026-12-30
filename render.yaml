@@ -1,0 +1,6 @@
+services:
+  - type: web
+    name: opsledger
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
