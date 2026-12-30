@@ -27,6 +27,12 @@ td,th{padding:9px 8px}td:first-child{font-variant-numeric:tabular-nums}
 .badge[data-state="Refunded"]{background:#d7eee0;color:#175b40}
 .badge[data-state="Escalated"],.badge[data-state="Failed"]{background:#f9eadb;color:#763d20}
 .badge[data-state="Approval pending"],.badge[data-state="Processing"]{background:#e0ecf4;color:#264d67}
+.dashboard-nav{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}
+.dashboard-nav [aria-pressed="true"]{background:#22634f;color:white}
+.dashboard-tools{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.dashboard-tools label{font-size:13px}.dashboard-tools input{max-width:100%}
+#activity{padding-left:22px}#activity li{margin:8px 0;overflow-wrap:anywhere}
+#dashboard [hidden]{display:none}
 @media(max-width:950px){main{grid-template-columns:1fr;padding:14px}}
 </style>
 <header><div><h1>OpsLedger</h1><small>Support and refund operations</small></div><label><input type="checkbox" id="chaos"> Chaos Mode</label></header>
@@ -51,9 +57,23 @@ td,th{padding:9px 8px}td:first-child{font-variant-numeric:tabular-nums}
 <details id="trace" hidden><summary>Execution details</summary><ol id="events" reversed></ol></details>
 <form id="chat"><input id="message" aria-label="Message" placeholder="Ask a question or enter ORD-101" maxlength="2000" required><button class="primary">Send</button></form>
 </section>
-<section><h2>Orders and refunds</h2><p id="status" role="status"></p><div class="scroll"><table>
-<thead><tr><th>Order</th><th>Product</th><th>Tier</th><th>Total</th><th>Shipment</th><th>Refund</th><th>Status</th></tr></thead>
-<tbody id="orders"></tbody></table></div></section>
+<section id="dashboard"><h2>Operations dashboard</h2>
+<nav class="dashboard-nav" aria-label="Dashboard views">
+<button data-view="orderPanel" aria-pressed="true">Orders and refunds</button>
+<button data-view="ticketPanel" aria-pressed="false">Support tickets</button>
+<button data-view="activityPanel" aria-pressed="false">Recent activity</button>
+</nav>
+<div class="dashboard-tools"><label for="filter">Search order or ticket ID</label>
+<input id="filter" placeholder="ORD-101 or SUP-…"></div>
+<p id="status" role="status"></p>
+<div id="orderPanel" class="scroll"><table aria-label="Orders and refunds">
+<thead><tr><th>Order</th><th>Product</th><th>Account</th><th>Tier</th><th>Total</th><th>Shipment</th><th>Refund</th><th>Status</th><th>Ticket</th><th>Updated</th></tr></thead>
+<tbody id="orders"></tbody></table><p id="ordersEmpty" hidden>No matching orders.</p></div>
+<div id="ticketPanel" class="scroll" hidden><table aria-label="Support tickets">
+<thead><tr><th>Ticket</th><th>Account</th><th>Order</th><th>Summary</th><th>Category</th><th>Status</th><th>Escalation</th><th>Assigned</th><th>Created</th><th>Updated</th></tr></thead>
+<tbody id="tickets"></tbody></table><p id="ticketsEmpty" hidden>No matching support tickets.</p></div>
+<div id="activityPanel" class="scroll" hidden><ol id="activity"></ol><p id="activityEmpty" hidden>No matching activity.</p></div>
+</section>
 </main>
 <dialog id="approval" aria-labelledby="approvalTitle">
 <h2 id="approvalTitle">Confirm refund</h2><dl id="quote"></dl>
@@ -61,7 +81,9 @@ td,th{padding:9px 8px}td:first-child{font-variant-numeric:tabular-nums}
 </dialog>
 <script>
 const get = id => document.getElementById(id);
-const session = [...crypto.getRandomValues(new Uint8Array(24))].map(value => value.toString(16).padStart(2, '0')).join('');
+const session = sessionStorage.getItem('opsledger.session')
+  || [...crypto.getRandomValues(new Uint8Array(24))].map(value => value.toString(16).padStart(2, '0')).join('');
+sessionStorage.setItem('opsledger.session', session);
 const money = cents => new Intl.NumberFormat('en-US', {style:'currency', currency:'USD'}).format(cents / 100);
 let pending = null, processingOrder = null, busy = false;
 function setBusy(value, status = '') {
@@ -142,26 +164,78 @@ async function json(url, payload) {
   if (!response.ok) throw new Error(body.message || 'Request failed');
   return body;
 }
+let dashboardData = {orders:[], tickets:[], activity:[]};
+let refreshSequence = 0;
+const dateLabel = value => value ? new Date(value).toLocaleString() : '—';
+const accountLabel = value => value ? 'ACCT-' + value : '—';
+function addCell(row, value) {
+  row.insertCell().textContent = value ?? '—';
+}
+function badgeCell(row, status) {
+  const badge = document.createElement('span');
+  badge.className = 'badge';
+  badge.dataset.state = status;
+  badge.textContent = status;
+  row.insertCell().append(badge);
+}
+function renderDashboard() {
+  const query = get('filter').value.trim().toUpperCase();
+  const matches = (...values) => !query || values.some(value => value?.toUpperCase().includes(query));
+  const orders = dashboardData.orders.filter(row => matches(row.id, row.ticket_id));
+  const tickets = dashboardData.tickets.filter(row => matches(row.id, row.order_id));
+  const activity = dashboardData.activity.filter(row => matches(row.ticket_id, row.order_id));
+  get('orders').replaceChildren(...orders.map(row => {
+    const tr = document.createElement('tr');
+    tr.dataset.order = row.id;
+    const refund = row.refund !== null ? money(row.refund) :
+      row.proposed_cents !== null ? money(row.proposed_cents) + ' proposed' : '—';
+    [row.id, row.product, accountLabel(row.account_ref), row.tier, money(row.cents), row.shipment, refund]
+      .forEach(value => addCell(tr, value));
+    badgeCell(tr, row.id === processingOrder ? 'Processing' : row.refund_status);
+    [row.ticket_id, dateLabel(row.updated_at)].forEach(value => addCell(tr, value));
+    return tr;
+  }));
+  get('tickets').replaceChildren(...tickets.map(row => {
+    const tr = document.createElement('tr');
+    [row.id, accountLabel(row.account_id), row.order_id, row.summary, row.category.replaceAll('_',' ')]
+      .forEach(value => addCell(tr, value));
+    badgeCell(tr, row.status);
+    [row.escalation_reason?.replaceAll('_',' '), row.assigned_employee, dateLabel(row.created_at), dateLabel(row.updated_at)]
+      .forEach(value => addCell(tr, value));
+    return tr;
+  }));
+  get('activity').replaceChildren(...activity.map(row => {
+    const item = document.createElement('li');
+    item.textContent = [dateLabel(row.created_at), row.kind, row.order_id, row.ticket_id, row.detail,
+      row.transaction_id].filter(Boolean).join(' · ');
+    return item;
+  }));
+  get('ordersEmpty').hidden = orders.length > 0;
+  get('ticketsEmpty').hidden = tickets.length > 0;
+  get('activityEmpty').hidden = activity.length > 0;
+}
 async function refresh() {
+  const sequence = ++refreshSequence;
+  get('status').textContent = 'Synchronizing dashboard…';
   try {
-    const rows = await json('/api/orders');
-    get('orders').replaceChildren(...rows.map(row => {
-      const tr = document.createElement('tr');
-      tr.dataset.order = row.id;
-      [row.id, row.product, row.tier, money(row.cents), row.shipment, row.refund === null ? '—' : money(row.refund)]
-        .forEach(value => tr.insertCell().textContent = value);
-      const badge = document.createElement('span');
-      badge.className = 'badge';
-      badge.dataset.state = row.id === processingOrder ? 'Processing' : row.refund_status;
-      badge.textContent = badge.dataset.state;
-      tr.insertCell().append(badge);
-      return tr;
-    }));
-    get('status').textContent = '';
+    const [orders, dashboard] = await Promise.all([json('/api/orders'), json('/api/dashboard')]);
+    if (sequence !== refreshSequence) return;
+    dashboardData = {orders, ...dashboard};
+    renderDashboard();
+    get('status').textContent = 'Last synchronized ' + dateLabel(dashboard.synchronized_at);
   } catch {
-    get('status').textContent = 'Orders could not be loaded.';
+    if (sequence === refreshSequence) get('status').textContent = 'Dashboard could not synchronize. Retrying automatically.';
   }
 }
+get('filter').addEventListener('input', renderDashboard);
+document.querySelectorAll('[data-view]').forEach(button => button.onclick = () => {
+  document.querySelectorAll('[data-view]').forEach(item => {
+    const selected = item === button;
+    item.setAttribute('aria-pressed', selected);
+    get(item.dataset.view).hidden = !selected;
+  });
+});
+setInterval(() => { if (!busy && !document.hidden) refresh(); }, 12000);
 async function send(message) {
   if (busy || !message.trim()) return;
   setBusy(true, 'Checking policies and order details…');
@@ -247,7 +321,7 @@ async function resolveApproval(action) {
     await refresh();
   } catch (error) {
     processingOrder = null;
-    get('operation').textContent = 'Outcome unavailable';
+    get('operation').textContent = 'Outcome unknown · retry this approval to check';
     say(error.message || 'Retry the same approval to check the outcome.', false, 'error');
     await refresh();
   } finally {
@@ -262,6 +336,8 @@ get('approval').onclose = () => {
 };
 get('accountToken')?.addEventListener('change', () => {
   showQuote(null);
+  dashboardData = {orders:[], tickets:[], activity:[]};
+  renderDashboard();
   get('suggestions').replaceChildren();
   get('operation').textContent = '';
   get('log').replaceChildren();
