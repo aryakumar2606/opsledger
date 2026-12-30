@@ -420,6 +420,26 @@ class ClarificationChecks(unittest.TestCase):
         self.assertEqual(reply["ticket"]["reason"], "unsupported_question")
         self.no_refund_work(reply)
 
+    def test_hypothetical_refund_answers_without_creating_approval(self):
+        self.chat("ORD-101")
+        for prompt in ("How much would I get back if I returned it?", "Would I get a full refund for ORD-101?"):
+            answer = self.chat(prompt)
+            self.assertIn("Estimated refund: $85.00", answer["message"])
+            self.assertIn("[Refund Policy §2]", answer["message"])
+            self.assertNotIn("approval", answer)
+            self.assertNotIn("ticket", answer)
+        with service.database() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM approvals").fetchone()[0], 0)
+        self.assertEqual(self.chat("I want a refund")["clarification"]["missing"], ["reason"])
+        self.assertEqual(self.chat("Changed my mind")["approval"]["cents"], 8500)
+
+    def test_estimate_can_collect_order_and_detect_completed_refund(self):
+        reply = self.chat("Would I get a full refund?")
+        self.assertEqual(reply["clarification"]["missing"], ["order_id"])
+        reply = self.chat("ORD-125")
+        self.assertIn("already has a refund", reply["message"])
+        self.assertNotIn("approval", reply)
+
     def test_hash_order_reference_overrides_remembered_order(self):
         self.chat("ORD-112")
         reply = self.chat("I want my money back for #118")

@@ -660,6 +660,10 @@ def respond(message: str, session_id: str, chaos: bool, trace: dict, account: in
         if not result.cents:
             state.status = "answered"
             return save(note + result.explanation)
+        if state.intent == "refund_estimate":
+            state.status = "answered"
+            explanation = result.explanation.replace("Proposed refund:", "Estimated refund:", 1)
+            return save(note + explanation, options=("I want a refund",))
         if state.intent == "defect":
             state.status = "answered"
             return save(note + result.explanation + " Would you like to request a refund or a replacement?",

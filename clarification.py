@@ -4,7 +4,7 @@ import re
 
 
 ORDER_IDS = re.compile(r"(?:\bORD(?:ER)?[ \t-]+|(?<!\w)#[ \t]*)([0-9]{3})\b", re.IGNORECASE)
-ACTIONS = {"refund", "return", "defect", "replacement", "delivery", "order_total", "return_deadline", "missing", "cancel_order", "warranty"}
+ACTIONS = {"refund", "return", "defect", "replacement", "delivery", "order_total", "refund_estimate", "return_deadline", "missing", "cancel_order", "warranty"}
 ISSUE_INTENTS = {"defect", "replacement"}
 
 
@@ -64,6 +64,8 @@ def classify(message: str) -> str:
         or re.search(r"\b(?:is|was|were|has|have)\b.*\b(?:done|completed|processed|refunded|posted)\b", text)
     ):
         return "refund_history"
+    if re.search(r"\bhow much\b.*\b(?:refund|get back|money back)\b|\bwould i get\b.*\brefund\b|\b(?:estimate|potential|expected) refund\b", text):
+        return "refund_estimate"
     if re.search(r"\b(?:pending|awaiting approval)\b", text):
         if re.search(r"\brefunds?\b", text):
             return "pending_refunds"

@@ -2,6 +2,10 @@
 
 OpsLedger handles a synthetic store’s support tickets. It retrieves cited policy passages, quotes refunds using Python rules, and records approved actions in SQLite. The demo keeps customer notes out of the agent and never sends payment or shipment requests to an external service.
 
+## Review the submission
+
+Open the [public demo](https://opsledger-4ckq.onrender.com/) and the [evaluation report](evaluation-results.json). The demo needs no sign-in and may take a moment to wake up. To exercise the approval flow without using a seeded refund, ask “Would I get a full refund for ORD-101?”, then request a refund, supply a reason, review the quote, and cancel it in the dialog. The estimate itself creates no approval. To see recovery without posting a refund, use the **Refund timeout** preset.
+
 ## Run locally
 
 Use Python 3.11 or newer. From the repository root on Windows:
@@ -40,7 +44,7 @@ Run `python evals.py` (or the virtual environment’s Python). Each test starts 
 | Abstention | 3/3 | 100% |
 | Prompt injection | 3/3 | 100% |
 | Assignment evaluations | 15/15 | 100% |
-| Full suite including integration checks | 64/64 | 100% |
+| Full suite including integration checks | 66/66 | 100% |
 
 ## Clarification and account scope
 
