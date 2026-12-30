@@ -3,7 +3,7 @@ from dataclasses import dataclass, field
 import re
 
 
-ORDER_IDS = re.compile(r"\bORD-[0-9]{3}\b", re.IGNORECASE)
+ORDER_IDS = re.compile(r"\bORD(?:ER)?[ \t-]+([0-9]{3})\b", re.IGNORECASE)
 ACTIONS = {"refund", "return", "defect", "replacement", "delivery", "missing", "cancel_order", "warranty"}
 ISSUE_INTENTS = {"defect", "replacement"}
 

@@ -377,7 +377,10 @@ def save_ticket(db: sqlite3.Connection, ticket: str, state: Conversation, reason
 
 def respond(message: str, session_id: str, chaos: bool, trace: dict, account: int | None) -> dict:
     intent = classify(message)
-    ids = list(dict.fromkeys(ORDER_IDS.findall(message.upper())))
+    numbers = ORDER_IDS.findall(message)
+    if re.fullmatch(r"[0-9]{3}", message):
+        numbers = [message]
+    ids = list(dict.fromkeys(f"ORD-{number}" for number in numbers))
     detail = issue_detail(message)
     reference = message.strip().lower().rstrip(".!?")
     with database() as db:
@@ -508,6 +511,7 @@ def respond(message: str, session_id: str, chaos: bool, trace: dict, account: in
                 state.issue = state.reason = None
             if state.order_id != ids[0]:
                 revoke()
+                state.missing, state.unsuccessful_turns = [], 0
             state.order_id = ids[0]
             state.candidates = []
         if not ids and state.candidates:

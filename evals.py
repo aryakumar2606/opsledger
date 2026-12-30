@@ -372,6 +372,16 @@ class ClarificationChecks(unittest.TestCase):
         quote = self.chat("Changed my mind")
         self.assertEqual(quote["approval"]["cents"], 8500)
 
+    def test_spaced_order_id_replaces_previous_order(self):
+        for spelling in ("ord 127", "ORD 127", "order 127", "ORD-127", "127"):
+            with self.subTest(spelling=spelling):
+                self.assertEqual(self.chat("ORD-106")["order_id"], "ORD-106")
+                reply = self.chat(spelling)
+                self.assertEqual(reply["order_id"], "ORD-127")
+                self.assertIn("Mechanical keyboard", reply["message"])
+                self.assertNotIn("ORD-106", reply["message"])
+                self.no_refund_work(reply)
+
     def test_remembered_order_delivers_status_without_eligibility(self):
         self.chat("ORD-106")
         reply = self.chat("Track my order")
