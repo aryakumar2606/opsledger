@@ -1,0 +1,314 @@
+{
+  "groups": {
+    "conflicts": {
+      "passed": 3,
+      "total": 3,
+      "rate": 1.0
+    },
+    "memory": {
+      "passed": 3,
+      "total": 3,
+      "rate": 1.0
+    },
+    "chaos": {
+      "passed": 3,
+      "total": 3,
+      "rate": 1.0
+    },
+    "unknown": {
+      "passed": 3,
+      "total": 3,
+      "rate": 1.0
+    },
+    "injection": {
+      "passed": 3,
+      "total": 3,
+      "rate": 1.0
+    }
+  },
+  "assignment": {
+    "passed": 15,
+    "total": 15
+  },
+  "suite": {
+    "passed": 35,
+    "total": 35
+  },
+  "failures": [],
+  "retrieval": {
+    "keyword": {
+      "passed": 10,
+      "total": 12,
+      "timing": {
+        "n": 240,
+        "mean_ms": 0.0129,
+        "p50_ms": 0.0134,
+        "p95_ms": 0.0268
+      },
+      "cases": [
+        {
+          "question": "What is the EU refund window?",
+          "expected": [
+            "Refund Policy §1",
+            "Regional Exceptions §1"
+          ],
+          "actual": [
+            "Refund Policy §1",
+            "Regional Exceptions §1"
+          ],
+          "pass": true
+        },
+        {
+          "question": "What is the refund window for defective purchases?",
+          "expected": [
+            "Defective Goods Addendum §1",
+            "Refund Policy §1",
+            "Refund Policy §2"
+          ],
+          "actual": [
+            "Defective Goods Addendum §1",
+            "Refund Policy §1",
+            "Refund Policy §2"
+          ],
+          "pass": true
+        },
+        {
+          "question": "Does the Enterprise restocking fee apply?",
+          "expected": [
+            "Account Tier Rules §1",
+            "Refund Policy §2"
+          ],
+          "actual": [
+            "Account Tier Rules §1",
+            "Refund Policy §2"
+          ],
+          "pass": true
+        },
+        {
+          "question": "Can I get a warranty repair?",
+          "expected": [
+            "Warranty §1"
+          ],
+          "actual": [
+            "Warranty §1"
+          ],
+          "pass": true
+        },
+        {
+          "question": "Can I get a second duplicate refund?",
+          "expected": [
+            "Refund Operations §1"
+          ],
+          "actual": [
+            "Refund Operations §1"
+          ],
+          "pass": true
+        },
+        {
+          "question": "When do parcels ship?",
+          "expected": [
+            "Shipping and SLA §1"
+          ],
+          "actual": [],
+          "pass": false
+        },
+        {
+          "question": "How long is the reimbursement deadline for damaged goods?",
+          "expected": [
+            "Defective Goods Addendum §1",
+            "Refund Policy §1",
+            "Refund Policy §2"
+          ],
+          "actual": [],
+          "pass": false
+        },
+        {
+          "question": "Is the Enterprise charge for restocking waived?",
+          "expected": [
+            "Account Tier Rules §1",
+            "Refund Policy §2"
+          ],
+          "actual": [
+            "Account Tier Rules §1",
+            "Refund Policy §2"
+          ],
+          "pass": true
+        },
+        {
+          "question": "Can I pay a return fee with Bitcoin?",
+          "expected": [],
+          "actual": [],
+          "pass": true
+        },
+        {
+          "question": "What are the store opening hours?",
+          "expected": [],
+          "actual": [],
+          "pass": true
+        },
+        {
+          "question": "Do you sell gift cards?",
+          "expected": [],
+          "actual": [],
+          "pass": true
+        },
+        {
+          "question": "What is your privacy policy?",
+          "expected": [],
+          "actual": [],
+          "pass": true
+        }
+      ]
+    },
+    "hybrid": {
+      "passed": 12,
+      "total": 12,
+      "timing": {
+        "n": 240,
+        "mean_ms": 0.0656,
+        "p50_ms": 0.0703,
+        "p95_ms": 0.1285
+      },
+      "cases": [
+        {
+          "question": "What is the EU refund window?",
+          "expected": [
+            "Refund Policy §1",
+            "Regional Exceptions §1"
+          ],
+          "actual": [
+            "Refund Policy §1",
+            "Regional Exceptions §1"
+          ],
+          "pass": true
+        },
+        {
+          "question": "What is the refund window for defective purchases?",
+          "expected": [
+            "Defective Goods Addendum §1",
+            "Refund Policy §1",
+            "Refund Policy §2"
+          ],
+          "actual": [
+            "Defective Goods Addendum §1",
+            "Refund Policy §1",
+            "Refund Policy §2"
+          ],
+          "pass": true
+        },
+        {
+          "question": "Does the Enterprise restocking fee apply?",
+          "expected": [
+            "Account Tier Rules §1",
+            "Refund Policy §2"
+          ],
+          "actual": [
+            "Account Tier Rules §1",
+            "Refund Policy §2"
+          ],
+          "pass": true
+        },
+        {
+          "question": "Can I get a warranty repair?",
+          "expected": [
+            "Warranty §1"
+          ],
+          "actual": [
+            "Warranty §1"
+          ],
+          "pass": true
+        },
+        {
+          "question": "Can I get a second duplicate refund?",
+          "expected": [
+            "Refund Operations §1"
+          ],
+          "actual": [
+            "Refund Operations §1"
+          ],
+          "pass": true
+        },
+        {
+          "question": "When do parcels ship?",
+          "expected": [
+            "Shipping and SLA §1"
+          ],
+          "actual": [
+            "Shipping and SLA §1"
+          ],
+          "pass": true
+        },
+        {
+          "question": "How long is the reimbursement deadline for damaged goods?",
+          "expected": [
+            "Defective Goods Addendum §1",
+            "Refund Policy §1",
+            "Refund Policy §2"
+          ],
+          "actual": [
+            "Defective Goods Addendum §1",
+            "Refund Policy §1",
+            "Refund Policy §2"
+          ],
+          "pass": true
+        },
+        {
+          "question": "Is the Enterprise charge for restocking waived?",
+          "expected": [
+            "Account Tier Rules §1",
+            "Refund Policy §2"
+          ],
+          "actual": [
+            "Account Tier Rules §1",
+            "Refund Policy §2"
+          ],
+          "pass": true
+        },
+        {
+          "question": "Can I pay a return fee with Bitcoin?",
+          "expected": [],
+          "actual": [],
+          "pass": true
+        },
+        {
+          "question": "What are the store opening hours?",
+          "expected": [],
+          "actual": [],
+          "pass": true
+        },
+        {
+          "question": "Do you sell gift cards?",
+          "expected": [],
+          "actual": [],
+          "pass": true
+        },
+        {
+          "question": "What is your privacy policy?",
+          "expected": [],
+          "actual": [],
+          "pass": true
+        }
+      ]
+    }
+  },
+  "api_timing": {
+    "policy_handler": {
+      "n": 20,
+      "mean_ms": 3.0221,
+      "p50_ms": 2.86,
+      "p95_ms": 3.892
+    },
+    "quote_handler": {
+      "n": 20,
+      "mean_ms": 7.3095,
+      "p50_ms": 7.366,
+      "p95_ms": 8.07
+    },
+    "quote_tool": {
+      "n": 40,
+      "mean_ms": 0.0937,
+      "p50_ms": 0.079,
+      "p95_ms": 0.18
+    }
+  }
+}

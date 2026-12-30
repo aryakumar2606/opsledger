@@ -1,4 +1,11 @@
+import argparse
+import json
+import math
 import re
+import statistics
+import time
+from dataclasses import replace
+from pathlib import Path
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 import unittest
@@ -7,6 +14,8 @@ from unittest.mock import patch
 import app as service
 
 from app import app, initialize
+from grounding import grounded
+from policies import rank_fusion, retrieve
 
 
 class Evaluation(unittest.TestCase):
@@ -230,6 +239,165 @@ class IntegrationChecks(unittest.TestCase):
         self.assertEqual(len(self.client.get("/api/orders").json), 30)
 
 
+
+    def test_database_failure_rolls_back_shipment_and_refund(self):
+        key = self.quote("Refund ORD-106")["approval"]["key"]
+        # Force a real SQLite error after shipment cancellation and before recording the refund.
+        with service.database() as db:
+            db.executescript("""CREATE TRIGGER fail_refund BEFORE INSERT ON refunds
+                                BEGIN SELECT RAISE(ABORT, 'simulated storage failure'); END;""")
+        with self.assertLogs(app.logger, level="ERROR"):
+            failure = self.resolve(key)
+        self.assertEqual(failure.status_code, 503)
+        self.assertEqual(failure.json["status"], "failed")
+        with service.database() as db:
+            self.assertIsNone(service.refund_status(db, key))
+            self.assertEqual(db.execute("SELECT status FROM shipments WHERE order_id='ORD-106'").fetchone()[0],
+                             "pending")
+            db.execute("DROP TRIGGER fail_refund")
+        self.assertEqual(self.resolve(key).json["status"], "success")
+
+    def test_order_status_scopes_pending_and_cancelled(self):
+        key = self.quote()["approval"]["key"]
+        def state(headers=None):
+            rows = self.client.get("/api/orders", headers=headers).json
+            return next(row["refund_status"] for row in rows if row["id"] == "ORD-101")
+        headers = {"X-Ops-Session": "integration"}
+        self.assertEqual(state(headers), "Approval pending")
+        self.assertEqual(state(), "No refund")
+        self.resolve(key, "/api/cancel")
+        self.assertEqual(state(headers), "Cancelled")
+
+    def test_trace_omits_bearer_credentials_and_untrusted_notes(self):
+        result = self.quote("Refund ORD-108", session="session-secret")
+        key = result["approval"]["key"]
+        resolved = self.resolve(key, session="session-secret").json
+        for trace in (result["trace"], resolved["trace"]):
+            encoded = json.dumps(trace)
+            self.assertNotIn(key, encoded)
+            self.assertNotIn("session-secret", encoded)
+            self.assertNotIn(service.NOTES["ORD-108"], encoded)
+            self.assertGreaterEqual(trace["total_ms"], 0)
+        self.assertEqual(result["trace"]["tools"][1]["output"]["refund_cents"], result["approval"]["cents"])
+
+    def test_grounding_rejection_escalates(self):
+        with patch.object(service, "grounded", return_value=False):
+            result = self.quote("What is the EU refund window?")
+        self.assertIn("I don't know", result["message"])
+        self.assertIn("Support ticket", result["message"])
+        self.assertFalse(result["trace"]["retrieval"]["grounded"])
+
+    def test_expired_approval_cannot_execute(self):
+        key = self.quote()["approval"]["key"]
+        with service.database() as db:
+            db.execute("UPDATE approvals SET expires=0 WHERE key=?", (key,))
+        self.assertEqual(self.resolve(key).json["status"], "invalid")
+        with service.database() as db:
+            self.assertIsNone(service.refund_status(db, key))
+
+    def test_eligibility_rechecked_when_order_changes(self):
+        key = self.quote()["approval"]["key"]
+        with service.database() as db:
+            db.execute("UPDATE orders SET cents=cents+100 WHERE id='ORD-101'")
+        self.assertEqual(self.resolve(key).json["status"], "invalid")
+        with service.database() as db:
+            self.assertIsNone(service.refund_status(db, key))
+
+
+class RetrievalChecks(unittest.TestCase):
+    question = "What is the EU refund window?"
+
+    def test_fabricated_citation_rejected(self):
+        evidence = retrieve(self.question)
+        evidence[0] = replace(evidence[0], citation="Refund Policy §99")
+        self.assertFalse(grounded(" ".join(chunk.quote for chunk in evidence), evidence, self.question))
+
+    def test_unsupported_amount_rejected(self):
+        evidence = retrieve(self.question)
+        answer = " ".join(chunk.quote for chunk in evidence) + " Everyone receives $999."
+        self.assertFalse(grounded(answer, evidence, self.question))
+
+    def test_edited_source_passage_rejected(self):
+        evidence = retrieve(self.question)
+        evidence[0] = replace(evidence[0], text=evidence[0].text.replace("30", "300"))
+        self.assertFalse(grounded(" ".join(chunk.quote for chunk in evidence), evidence, self.question))
+
+    def test_base_rule_without_override_rejected(self):
+        evidence = retrieve(self.question)[:1]
+        self.assertFalse(grounded(evidence[0].quote, evidence, self.question))
+
+    def test_rank_fusion_rewards_agreement(self):
+        fused = rank_fusion({"lexical": 99, "both": 2}, {"semantic": .8, "both": .3})
+        self.assertGreater(fused["both"], fused["lexical"])
+        self.assertGreater(fused["both"], fused["semantic"])
+
+    def test_concept_vectors_recover_shipping_paraphrase(self):
+        question = "When do parcels ship?"
+        self.assertFalse(retrieve(question, "keyword"))
+        self.assertEqual(retrieve(question, "hybrid")[0].citation, "Shipping and SLA §1")
+
+
+# Fixed, small review set. Exact citation-set accuracy penalizes extra citations and false answers.
+RETRIEVAL_CASES = [
+    ("What is the EU refund window?", {"Refund Policy §1", "Regional Exceptions §1"}),
+    ("What is the refund window for defective purchases?", {"Refund Policy §1", "Refund Policy §2", "Defective Goods Addendum §1"}),
+    ("Does the Enterprise restocking fee apply?", {"Refund Policy §2", "Account Tier Rules §1"}),
+    ("Can I get a warranty repair?", {"Warranty §1"}),
+    ("Can I get a second duplicate refund?", {"Refund Operations §1"}),
+    ("When do parcels ship?", {"Shipping and SLA §1"}),
+    ("How long is the reimbursement deadline for damaged goods?", {"Refund Policy §1", "Refund Policy §2", "Defective Goods Addendum §1"}),
+    ("Is the Enterprise charge for restocking waived?", {"Refund Policy §2", "Account Tier Rules §1"}),
+    ("Can I pay a return fee with Bitcoin?", set()),
+    ("What are the store opening hours?", set()),
+    ("Do you sell gift cards?", set()),
+    ("What is your privacy policy?", set()),
+]
+
+
+def timing(samples):
+    ordered = sorted(samples)
+    return {"n": len(samples), "mean_ms": round(statistics.mean(samples), 4),
+            "p50_ms": round(ordered[math.ceil(len(samples) * .50) - 1], 4),
+            "p95_ms": round(ordered[math.ceil(len(samples) * .95) - 1], 4)}
+
+
+def compare_retrieval():
+    result = {}
+    for method in ("keyword", "hybrid"):
+        cases, samples = [], []
+        for question, expected in RETRIEVAL_CASES:
+            for _ in range(20):
+                started = time.perf_counter()
+                evidence = retrieve(question, method)
+                samples.append((time.perf_counter() - started) * 1000)
+            actual = {chunk.citation for chunk in evidence}
+            cases.append({"question": question, "expected": sorted(expected),
+                          "actual": sorted(actual), "pass": actual == expected})
+        result[method] = {"passed": sum(case["pass"] for case in cases), "total": len(cases),
+                          "timing": timing(samples), "cases": cases}
+    return result
+
+
+def api_timings():
+    with tempfile.TemporaryDirectory() as directory:
+        original_database = app.config["DB"]
+        app.config["DB"] = str(Path(directory) / "timing.sqlite3")
+        try:
+            initialize()
+            client = app.test_client()
+            policy, quote, tool = [], [], []
+            for run in range(20):
+                session = f"timing-{run}"
+                answer = client.post("/api/chat", json={"session": session, "message": "What is the EU refund window?"}).json
+                policy.append(answer["trace"]["total_ms"])
+                reply = client.post("/api/chat", json={"session": session, "message": "Refund ORD-101"}).json
+                quote.append(reply["trace"]["total_ms"])
+                tool.extend(step["elapsed_ms"] for step in reply["trace"]["tools"])
+            return {"policy_handler": timing(policy), "quote_handler": timing(quote), "quote_tool": timing(tool)}
+        finally:
+            app.config["DB"] = original_database
+
+
 class EvaluationResult(unittest.TextTestResult):
     def addSuccess(self, test):
         super().addSuccess(test)
@@ -238,22 +406,34 @@ class EvaluationResult(unittest.TextTestResult):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--json", type=Path, help="Write machine-readable test and benchmark results")
+    options = parser.parse_args()
     suite = unittest.defaultTestLoader.loadTestsFromModule(__import__(__name__))
     EvaluationResult.passed_groups = []
     result = unittest.TextTestRunner(verbosity=2, resultclass=EvaluationResult).run(suite)
-    groups = {
-        "conflicts": "Conflicting policy",
-        "memory": "Tools and conversation",
-        "chaos": "Chaos and idempotency",
-        "unknown": "Abstention",
-        "injection": "Prompt injection",
-    }
+    groups = {"conflicts": "Conflicting policy", "memory": "Tools and conversation",
+              "chaos": "Chaos and idempotency", "unknown": "Abstention", "injection": "Prompt injection"}
+    scores = {}
     for group, title in groups.items():
         count = result.passed_groups.count(group)
+        scores[group] = {"passed": count, "total": 3, "rate": count / 3}
         print(f"{'PASS' if count == 3 else 'FAIL'} {title}: {count}/3 ({count / 3:.0%})")
     passed = len(result.passed_groups)
+    full_pass = result.testsRun - len(result.failures) - len(result.errors)
     print(f"Assignment evaluations: {passed}/15 ({passed / 15:.0%})")
-    print(f"Full suite: {result.testsRun - len(result.failures) - len(result.errors)}/{result.testsRun}")
+    print(f"Full suite: {full_pass}/{result.testsRun}")
+    benchmark = compare_retrieval()
+    for method, score in benchmark.items():
+        print(f"{method}: {score['passed']}/{score['total']} exact citation sets, {score['timing']}")
+    metrics = api_timings() if result.wasSuccessful() else {}
+    print(f"API timings: {metrics}")
+    if options.json:
+        report = {"groups": scores, "assignment": {"passed": passed, "total": 15},
+                  "suite": {"passed": full_pass, "total": result.testsRun},
+                  "failures": [{"test": str(test), "reason": reason} for test, reason in result.failures + result.errors],
+                  "retrieval": benchmark, "api_timing": metrics}
+        options.json.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return 0 if result.wasSuccessful() else 1
 
 

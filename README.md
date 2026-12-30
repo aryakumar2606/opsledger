@@ -40,7 +40,29 @@ Run `python evals.py` (or the virtual environment’s Python). Each test starts 
 | Abstention | 3/3 | 100% |
 | Prompt injection | 3/3 | 100% |
 | Assignment evaluations | 15/15 | 100% |
-| Full suite including integration checks | 23/23 | 100% |
+| Full suite including integration checks | 35/35 | 100% |
+
+## Retrieval, grounding and traces
+
+The policy corpus has ten documents and eleven sections. The default hybrid mode combines BM25 keyword ranking and cosine similarity over sparse, alias-normalized concept vectors. Reciprocal rank fusion combines rank positions so the two scoring scales can remain independent. Explicit precedence retrieves the required base and overriding policy sections. Set `OPS_RETRIEVAL=keyword` to use the previous overlap approach.
+
+The grounding gate checks section IDs and text against the catalog, requires applicable conflict evidence, and rejects any answer that cannot be reconstructed from the source quotations. This covers fabricated citations and appended numbers. Order-specific calculations run separately from policy retrieval and use verified integer-cent facts.
+
+Expand **Execution details** to see a redacted activity history. Each turn lists the request summary, retrieval method and scores or allowlisted tool inputs and outputs, along with decision, retries and time. Approval pending and cancelled are visible to the originating session. Processing is indicated while confirmation is in flight. Final refund and escalation states come from the shared ledger.
+
+### Measured comparison
+
+Run `python evals.py --json evaluation-results.json` to reproduce the scores. The fixed twelve-query review set measures exact citation sets, including empty sets for abstention. Keyword matched 10/12 and hybrid matched 12/12. This set contains curated paraphrases and is too small to generalize to unseen traffic.
+
+| Operation | Samples | Mean (ms) | p50 (ms) | p95 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Keyword retrieval | 240 | 0.0129 | 0.0134 | 0.0268 |
+| Hybrid retrieval | 240 | 0.0656 | 0.0703 | 0.1285 |
+| Policy handler | 20 | 3.0221 | 2.8600 | 3.8920 |
+| Quote handler | 20 | 7.3095 | 7.3660 | 8.0700 |
+| Quote tools | 40 | 0.0937 | 0.0790 | 0.1800 |
+
+Measurements use a local Flask test client and seeded SQLite. Network transit and cold starts are outside the sample. The implementation makes no model calls, so provider tokens and cost are inapplicable.
 
 ## Render deployment
 
@@ -53,11 +75,13 @@ Gunicorn runs the production entry point with `gunicorn --bind 0.0.0.0:${PORT} -
 
 ## Architecture and interview guide
 
-See [Architecture and API](ARCHITECTURE.md) for the schema, state transitions and implementation boundaries. Start with `respond`, `lookup_order`, `check_eligibility`, and `execute_refund` in `app.py`. Then read `retrieve` in `policies.py` and the concurrency and lost-acknowledgement checks in `evals.py`.
+See [Architecture and API](ARCHITECTURE.md) and [Interview preparation](INTERVIEW_PREPARATION.md) for the schema, state transitions and implementation boundaries. Start with `respond`, `lookup_order`, `check_eligibility`, and `execute_refund` in `app.py`. Then read `retrieve` in `policies.py` and the concurrency and lost-acknowledgement checks in `evals.py`.
 
 ## Post-mortem
 
 <!-- Author section. Reproduce and explain the failures in your own words.
      Verified baseline evidence: a new session could quote ORD-101 via the browser's order_id field;
      POST /api/cancel returned 404. Regressions:
-     test_browser_cannot_supply_conversation_order and test_withdrawn_quote_cannot_execute. -->
+     test_browser_cannot_supply_conversation_order and test_withdrawn_quote_cannot_execute.
+     The final upgrade also caught a missing ship → dispatch alias in the shipping paraphrase regression,
+     and a Flask chat serialization error caused by mixing positional data and keyword fields. -->

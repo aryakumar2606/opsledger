@@ -1,6 +1,6 @@
 # Architecture and API
 
-The browser sends chat turns and explicit approval decisions to Flask. Pydantic validates JSON before the handler opens a write transaction. The agent uses deterministic intent rules and keyword retrieval. Policy answers quote selected sections directly. Order-specific eligibility uses verified database facts and fixed precedence rules, then cites the applicable sections.
+The browser sends chat turns and explicit approval decisions to Flask. Pydantic validates JSON before the handler opens a write transaction. The agent uses deterministic intent rules and hybrid retrieval. Policy answers quote selected sections directly. Order-specific eligibility uses verified database facts and fixed precedence rules, then cites the applicable sections.
 
 ## Refund flow
 
@@ -45,4 +45,11 @@ Bad input returns 400. A database error returns 503 and asks the browser to repl
 
 ## Boundaries
 
-The deployed demo uses conditional keywords, exact source excerpts and synthetic operations. It has no model provider, vector index or external ticket delivery. Unusual paraphrases can require a human handoff. Public visitors share the synthetic ledger, and the session identifier is not customer authentication. A real deployment needs authenticated account access, abuse controls, retention rules and durable integrations. The trace exposes only cited policies, operation states and timing. It omits customer notes, session IDs and approval keys.
+The demo uses conditional keywords, sparse concept vectors, exact source excerpts and simulated operations. It loads the index in process and requires no model provider or external ticket delivery. Unusual paraphrases can require a human handoff. Public visitors share the synthetic ledger, and the session identifier is not customer authentication. A real deployment needs authenticated account access, abuse controls, retention rules and durable integrations. The trace exposes only cited policies, operation states and timing. It omits customer notes, session IDs and approval keys.
+
+
+## Retrieval and trace
+
+`policies.py` ranks sections with BM25 and cosine over sparse concept vectors. RRF merges rankings. Explicit precedence supplies the ordered base and override bundle. `grounding.py` validates canonical chunk IDs and text, conflict coverage and the exact output string. The deterministic transaction path uses verified facts separately.
+
+Chat and confirmation responses include structured trace records with a request summary, source chunks, retrieval scores, selected tool inputs and outputs, events and elapsed milliseconds as applicable. The browser retains recent results in its current page. The database stores refund operation events and support records. The table exposes pending and cancelled state for the requesting session through the `X-Ops-Session` header. Processing is a browser state while the transaction is in flight. A storage error rolls back and returns a retryable 503. The shared table displays escalated outcomes after commit.
