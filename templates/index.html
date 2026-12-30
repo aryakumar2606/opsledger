@@ -6,14 +6,23 @@
 <style>
 *{box-sizing:border-box}body{margin:0;background:#eef1ec;color:#182a25;font:15px system-ui,sans-serif}
 header{background:#17382f;color:#fff;padding:22px max(24px,calc((100vw - 1180px)/2));display:flex;justify-content:space-between;align-items:center;gap:12px}
-h1,h2,p{margin:0}h1{font-size:26px}h2{font-size:17px}main{max-width:1220px;margin:auto;padding:24px;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:20px}
+h1,h2,p,dl{margin:0}h1{font-size:26px}h2{font-size:17px}main{max-width:1280px;margin:auto;padding:24px;display:grid;grid-template-columns:minmax(0,0.85fr) minmax(0,1.15fr);gap:20px}
 section,dialog{background:white;border:1px solid #d4ded6;border-radius:14px;padding:20px}
 button,input{font:inherit;border:1px solid #b9c9bf;border-radius:8px;padding:9px 12px}button{cursor:pointer;background:#f2f6f2;color:inherit}button:disabled{opacity:.55;cursor:wait}button.primary{background:#22634f;color:white;border-color:#22634f}
 .presets,form{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}form input{min-width:0;flex:1}
 #log{height:390px;overflow:auto;display:flex;flex-direction:column;gap:12px;padding:13px 0}.message{background:#eff4f0;padding:12px;border-radius:8px;line-height:1.45}.user{background:#dbece4;align-self:flex-end}
 .scroll{overflow:auto;max-height:470px;margin-top:14px}table{border-collapse:collapse;width:100%;white-space:nowrap;text-align:left}td,th{padding:9px 11px;border-bottom:1px solid #e6ede7}th{background:#eff4f0;position:sticky;top:0}
 dialog::backdrop{background:#12352daa}dialog p{margin-top:12px}small{color:#d4e6dd}#status{margin-top:8px}
-@media(max-width:810px){main{grid-template-columns:1fr;padding:14px}}
+#operation,#chatStatus{margin-top:10px;color:#37554a;line-height:1.5}
+.message{overflow-wrap:anywhere}.message strong{display:block;margin-bottom:4px;font-size:12px}
+.message cite{font-style:normal;color:#28604d;font-weight:600}
+.message.error{background:#fff0e4}.message.success{background:#def0e5}
+dialog{width:min(440px,calc(100% - 24px));color:inherit}
+dialog dl{display:grid;grid-template-columns:auto 1fr;gap:7px 14px;margin-top:14px}
+dialog dt{font-weight:600}dialog dd{margin:0;overflow-wrap:anywhere}
+td,th{padding:9px 8px}td:first-child{font-variant-numeric:tabular-nums}
+#trace{margin-top:12px}#trace ul{padding-left:24px}
+@media(max-width:950px){main{grid-template-columns:1fr;padding:14px}}
 </style>
 <header><div><h1>OpsLedger</h1><small>Support and refund operations</small></div><label><input type="checkbox" id="chaos"> Chaos Mode</label></header>
 <main>
@@ -26,29 +35,69 @@ dialog::backdrop{background:#12352daa}dialog p{margin-top:12px}small{color:#d4e6
 </div>
 <div id="log" role="log" aria-live="polite"><p class="message">Ask about a refund policy or enter an order ID to check eligibility.</p></div>
 <button id="review" hidden>Review refund</button>
+<button id="withdraw" hidden>Cancel quote</button>
+<p id="chatStatus" role="status"></p>
+<p id="operation" role="status"></p>
+<details id="trace" hidden><summary>Execution details</summary><ul id="events"></ul></details>
 <form id="chat"><input id="message" aria-label="Message" placeholder="Ask a question or enter ORD-101" maxlength="2000" required><button class="primary">Send</button></form>
 </section>
 <section><h2>Orders and refunds</h2><p id="status" role="status"></p><div class="scroll"><table>
-<thead><tr><th>Order</th><th>Product</th><th>Tier</th><th>Total</th><th>Shipment</th><th>Refund</th></tr></thead>
+<thead><tr><th>Order</th><th>Product</th><th>Tier</th><th>Total</th><th>Shipment</th><th>Refund</th><th>Status</th></tr></thead>
 <tbody id="orders"></tbody></table></div></section>
 </main>
-<dialog id="approval"><h2>Confirm refund</h2><p id="quote"></p><form method="dialog"><button value="cancel">Back</button><button class="primary" value="confirm">Confirm refund</button></form></dialog>
+<dialog id="approval" aria-labelledby="approvalTitle">
+<h2 id="approvalTitle">Confirm refund</h2><dl id="quote"></dl>
+<form method="dialog"><button value="back">Back</button><button value="cancel">Cancel refund</button><button class="primary" value="confirm">Confirm refund</button></form>
+</dialog>
 <script>
 const get = id => document.getElementById(id);
 const session = [...crypto.getRandomValues(new Uint8Array(24))].map(value => value.toString(16).padStart(2, '0')).join('');
 const money = cents => new Intl.NumberFormat('en-US', {style:'currency', currency:'USD'}).format(cents / 100);
-let order_id = null, pending = null, busy = false;
-function say(text, user = false) {
+let pending = null, busy = false;
+function setBusy(value, status = '') {
+  busy = value;
+  document.querySelectorAll('#chat button, #review, #withdraw, .presets button').forEach(button => {
+    button.disabled = value;
+  });
+  get('chatStatus').textContent = status;
+}
+function showQuote(value) {
+  pending = value;
+  get('review').hidden = !value;
+  get('withdraw').hidden = !value;
+}
+function trace(events) {
+  get('trace').hidden = !events.length;
+  get('events').replaceChildren(...events.map(text => {
+    const item = document.createElement('li');
+    item.textContent = text;
+    return item;
+  }));
+}
+function say(text, user = false, status = '') {
   const line = document.createElement('p');
-  line.className = user ? 'message user' : 'message';
-  line.textContent = text;
+  line.className = ['message', user ? 'user' : status].filter(Boolean).join(' ');
+  const who = document.createElement('strong');
+  who.textContent = user ? 'You' : 'OpsLedger';
+  line.append(who);
+  for (const part of text.split(/(\[[^\]]+\])/)) {
+    if (user || !part.startsWith('[')) {
+      line.append(document.createTextNode(part));
+    } else {
+      const cite = document.createElement('cite');
+      cite.textContent = part;
+      line.append(cite);
+    }
+  }
   get('log').append(line);
   line.scrollIntoView({block:'nearest'});
 }
 async function json(url, payload) {
-  const response = await fetch(url, payload ? {
+  const options = {signal:AbortSignal.timeout(12000)};
+  if (payload) Object.assign(options, {
     method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)
-  } : {});
+  });
+  const response = await fetch(url, options);
   if (!response.ok) throw new Error('Request failed');
   return response.json();
 }
@@ -57,7 +106,7 @@ async function refresh() {
     const rows = await json('/api/orders');
     get('orders').replaceChildren(...rows.map(row => {
       const tr = document.createElement('tr');
-      [row.id, row.product, row.tier, money(row.cents), row.shipment, row.refund === null ? '—' : money(row.refund)]
+      [row.id, row.product, row.tier, money(row.cents), row.shipment, row.refund === null ? '—' : money(row.refund), row.refund_status]
         .forEach(value => tr.insertCell().textContent = value);
       return tr;
     }));
@@ -68,20 +117,24 @@ async function refresh() {
 }
 async function send(message) {
   if (busy || !message.trim()) return;
-  busy = true;
-  get('review').hidden = true;
-  pending = null;
+  setBusy(true, 'Checking policies and order details…');
+  showQuote(null);
+  trace([]);
+  get('operation').textContent = '';
   say(message, true);
   try {
-    const reply = await json('/api/chat', {message, session, order_id, chaos:get('chaos').checked});
-    order_id = reply.order_id;
-    pending = reply.approval;
+    const reply = await json('/api/chat', {message, session, chaos:get('chaos').checked});
+    showQuote(reply.approval);
     say(reply.message);
-    get('review').hidden = !pending;
+    if (reply.approval) {
+      get('operation').textContent = reply.approval.scenario
+        ? reply.approval.scenario + ' · Awaiting approval' : 'Awaiting approval';
+    }
+    if (reply.evidence) trace(reply.evidence.map(chunk => chunk.citation + ' · ' + chunk.text));
   } catch {
-    say('The request failed. Please try again.');
+    say('The request did not complete. Send a new message to continue.', false, 'error');
   } finally {
-    busy = false;
+    setBusy(false);
   }
 }
 get('chat').onsubmit = event => {
@@ -98,25 +151,49 @@ document.querySelectorAll('[data-text]').forEach(button => button.onclick = () =
 });
 get('review').onclick = () => {
   if (busy || !pending) return;
-  get('quote').textContent = 'Refund ' + money(pending.cents) + ' for ' + pending.order_id + '?';
+  const fields = [
+    ['Order', pending.order_id], ['Product', pending.product],
+    ['Refund amount', money(pending.cents)],
+    ['Reason', pending.reason === 'defective_item' ? 'Defective item' : 'Return'],
+    ['Eligibility', 'Eligible']
+  ];
+  if (pending.scenario) fields.push(['Chaos scenario', pending.scenario]);
+  get('quote').replaceChildren(...fields.flatMap(([label, value]) => {
+    const term = document.createElement('dt');
+    const description = document.createElement('dd');
+    term.textContent = label;
+    description.textContent = value;
+    return [term, description];
+  }));
   get('approval').returnValue = '';
   get('approval').showModal();
 };
-get('approval').onclose = async () => {
-  if (get('approval').returnValue !== 'confirm' || busy || !pending) return;
-  busy = true;
-  get('review').hidden = true;
+
+async function resolveApproval(action) {
+  if (busy || !pending) return;
+  setBusy(true, action === 'confirm' ? 'Checking refund outcome…' : 'Cancelling quote…');
   try {
-    const result = await json('/api/confirm', {session, key:pending.key});
-    say(result.message);
-    pending = null;
+    const result = await json('/api/' + action, {session, key:pending.key});
+    const tone = result.status === 'success' ? 'success' : result.status === 'cancelled' ? '' : 'error';
+    say(result.message, false, tone);
+    get('operation').textContent = {
+      success:'Refund recorded', escalated:'Human review required', invalid:'Approval unavailable',
+      cancelled:'Quote cancelled'
+    }[result.status];
+    trace([...result.events, 'Response: ' + result.elapsed_ms + ' ms']);
+    showQuote(null);
     await refresh();
   } catch {
-    say('Could not confirm the outcome. Use Review refund to retry this approval.');
-    get('review').hidden = false;
+    say('The result is unavailable. Retry the same approval to check the outcome.', false, 'error');
   } finally {
-    busy = false;
+    setBusy(false);
   }
+}
+
+get('withdraw').onclick = () => resolveApproval('cancel');
+get('approval').onclose = () => {
+  if (get('approval').returnValue === 'confirm') resolveApproval('confirm');
+  if (get('approval').returnValue === 'cancel') resolveApproval('cancel');
 };
 refresh();
 </script>
