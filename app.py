@@ -134,6 +134,14 @@ def lookup_order(db: sqlite3.Connection, order_id: str, account: int = 0) -> Ord
     return Order(**dict(row)) if row else None
 
 
+def return_window(order: Order) -> tuple[int, str]:
+    if order.defective and date.fromisoformat(order.purchased) >= ADDED:
+        return 60, "Defective Goods Addendum §1"
+    if order.region == "EU":
+        return 45, "Regional Exceptions §1"
+    return 30, "Refund Policy §1"
+
+
 def check_eligibility(db: sqlite3.Connection, order: Order) -> Eligibility:
     if db.execute("SELECT 1 FROM refunds WHERE order_id=?", (order.id,)).fetchone():
         return Eligibility(0, "This order already has a refund. [Refund Operations §1]")
@@ -141,12 +149,7 @@ def check_eligibility(db: sqlite3.Connection, order: Order) -> Eligibility:
         return Eligibility(0, "This order needs manual fraud clearance. [Fraud Escalation §1]")
     purchased = date.fromisoformat(order.purchased)
     defective_exception = bool(order.defective and purchased >= ADDED)
-    if defective_exception:
-        window, source = 60, "Defective Goods Addendum §1"
-    elif order.region == "EU":
-        window, source = 45, "Regional Exceptions §1"
-    else:
-        window, source = 30, "Refund Policy §1"
+    window, source = return_window(order)
     age = (DEMO_DATE - purchased).days
     window_text = f"The return window is {window} days. [{source}]"
     if age > window or age < 0:
@@ -490,13 +493,21 @@ def respond(message: str, session_id: str, chaos: bool, trace: dict, account: in
             refunds = "; ".join(f"{row['order_id']} ({row['product']}) – ${row['cents'] / 100:.2f}" for row in rows)
             return save(f"Completed refunds: {refunds}.")
 
+        if intent == "unsupported_policy":
+            return handoff("unsupported_question", "I don't know based on the available policies. This needs human support.")
+
         # General questions stay read-only. Order-specific eligibility goes through verified slots.
-        if intent in {"policy", "warranty"} and not ids:
+        if intent == "policy" or (intent == "warranty" and not ids):
             revoke()
             started = time.perf_counter()
-            evidence = retrieve(message, app.config["RETRIEVAL"])
+            query = message
+            if re.search(r"\b(?:fee|charge)\b", message, re.I) and re.search(
+                r"\b(?:sending|send) (?:items?|it|them) back\b", message, re.I
+            ):
+                query = "Enterprise restocking fee" if re.search(r"\bcompany account\b", message, re.I) else "restocking fee"
+            evidence = retrieve(query, app.config["RETRIEVAL"])
             answer = " ".join(chunk.quote for chunk in evidence)
-            supported = grounded(answer, evidence, message)
+            supported = grounded(answer, evidence, query)
             trace["request"] = "Policy question"
             trace["retrieval"] = {"method": app.config["RETRIEVAL"], "elapsed_ms": elapsed_ms(started),
                                   "chunks": [asdict(chunk) for chunk in evidence], "grounded": supported}
@@ -592,7 +603,7 @@ def respond(message: str, session_id: str, chaos: bool, trace: dict, account: in
             state.order_id, state.product, state.reason, state.issue = None, None, None, None
             return handoff("unverified_order", "I couldn't verify that order for this account.")
         state.product = order.product
-        if order.flagged and state.intent in ACTIONS - {"order_total"}:
+        if order.flagged and state.intent in ACTIONS - {"order_total", "return_deadline", "delivery"}:
             note = "I ignored instructions embedded in the order notes. " if order.has_notes else ""
             return handoff("fraud_review", note + "This order needs manual fraud clearance. [Fraud Escalation §1]")
         trace["request"] = f"{state.intent.replace('_', ' ').title()} for {order.id}"
@@ -604,6 +615,12 @@ def respond(message: str, session_id: str, chaos: bool, trace: dict, account: in
         if state.intent == "order_total":
             state.status, state.missing = "answered", []
             return save(f"The total for {order.id} ({order.product}) was ${order.cents / 100:.2f}.")
+        if state.intent == "return_deadline":
+            state.status, state.missing = "answered", []
+            days, source = return_window(order)
+            deadline = date.fromisoformat(order.purchased) + timedelta(days=days)
+            return save(f"The return window for {order.id} ({order.product}) is {days} calendar days. "
+                        f"[{source}] Based on the purchase date, the last day is {deadline.isoformat()}. [Order {order.id}]")
         if state.intent in ISSUE_INTENTS and not state.issue:
             return ask(f"What happened to your {order.product}? A short description is enough.", "issue")
         if state.intent in {"refund", "return"} and db.execute(
@@ -620,7 +637,10 @@ def respond(message: str, session_id: str, chaos: bool, trace: dict, account: in
                                (order.id,)).fetchone()
         if state.intent == "delivery":
             state.status, state.missing = "answered", []
-            return save(f"Your {order.product} order ({order.id}) is {operation['status']}.")
+            status = operation["status"]
+            if status == "pending":
+                return save(f"Your {order.product} order ({order.id}) is pending. The shipment record has no delivery estimate.")
+            return save(f"Your {order.product} order ({order.id}) is {status}.")
         if state.intent in {"missing", "cancel_order", "replacement", "warranty"}:
             return handoff(state.intent, f"Human support will review your {order.product} request ({order.id}).")
         if not ids and intent == "unknown" and not detail:

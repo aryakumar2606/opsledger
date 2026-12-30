@@ -395,6 +395,52 @@ class ClarificationChecks(unittest.TestCase):
         other = self.chat("How much did I pay for order 127?")
         self.assertIn("$68.99", other["message"])
 
+    def test_unrehearsed_cost_and_shipping_followups_use_order_context(self):
+        self.chat("ORD-112")
+        price = self.chat("what did this set me back?")
+        self.assertIn("ORD-112", price["message"])
+        self.assertIn("$68.99", price["message"])
+        shipping = self.chat("has it shipped yet?")
+        self.assertIn("ORD-112", shipping["message"])
+        self.assertIn("delivered", shipping["message"])
+        for reply in (price, shipping):
+            self.assertNotIn("ticket", reply)
+            self.no_refund_work(reply)
+
+    def test_unrehearsed_return_deadline_uses_override_without_refund_flow(self):
+        self.chat("ORD-103")
+        reply = self.chat("how long do I have to send it back?")
+        self.assertIn("45 calendar days", reply["message"])
+        self.assertIn("[Regional Exceptions §1]", reply["message"])
+        self.no_refund_work(reply)
+
+    def test_gift_card_refund_abstains_even_with_selected_order(self):
+        self.chat("ORD-112")
+        reply = self.chat("can you refund my gift card balance?")
+        self.assertEqual(reply["ticket"]["reason"], "unsupported_question")
+        self.no_refund_work(reply)
+
+    def test_hash_order_reference_overrides_remembered_order(self):
+        self.chat("ORD-112")
+        reply = self.chat("I want my money back for #118")
+        self.assertEqual(reply["order_id"], "ORD-118")
+        self.assertIn("Canvas backpack", reply["message"])
+        self.assertEqual(reply["clarification"]["missing"], ["reason"])
+        self.no_refund_work(reply)
+
+    def test_parcel_arrival_followup_does_not_invent_delivery_date(self):
+        self.assertEqual(self.chat("When will my parcel get here?")["clarification"]["missing"], ["order_id"])
+        reply = self.chat("ORD-106")
+        self.assertIn("pending", reply["message"])
+        self.assertIn("no delivery estimate", reply["message"])
+        self.no_refund_work(reply)
+
+    def test_company_account_fee_question_cites_base_and_conditional_override(self):
+        reply = self.chat("Does my company account pay a fee for sending items back?")
+        self.assertIn("[Refund Policy §2]", reply["message"])
+        self.assertIn("[Account Tier Rules §1]", reply["message"])
+        self.no_refund_work(reply)
+
     def test_pending_refunds_are_read_only_and_session_scoped(self):
         self.assertIn("no refunds awaiting approval", self.chat("any pending refunds?")["message"])
         quote = self.chat("Refund ORD-101 because I ordered by mistake")

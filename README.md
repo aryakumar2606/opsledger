@@ -40,7 +40,7 @@ Run `python evals.py` (or the virtual environment’s Python). Each test starts 
 | Abstention | 3/3 | 100% |
 | Prompt injection | 3/3 | 100% |
 | Assignment evaluations | 15/15 | 100% |
-| Full suite including integration checks | 58/58 | 100% |
+| Full suite including integration checks | 64/64 | 100% |
 
 ## Clarification and account scope
 

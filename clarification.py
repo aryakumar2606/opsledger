@@ -3,8 +3,8 @@ from dataclasses import dataclass, field
 import re
 
 
-ORDER_IDS = re.compile(r"\bORD(?:ER)?[ \t-]+([0-9]{3})\b", re.IGNORECASE)
-ACTIONS = {"refund", "return", "defect", "replacement", "delivery", "order_total", "missing", "cancel_order", "warranty"}
+ORDER_IDS = re.compile(r"(?:\bORD(?:ER)?[ \t-]+|(?<!\w)#[ \t]*)([0-9]{3})\b", re.IGNORECASE)
+ACTIONS = {"refund", "return", "defect", "replacement", "delivery", "order_total", "return_deadline", "missing", "cancel_order", "warranty"}
 ISSUE_INTENTS = {"defect", "replacement"}
 
 
@@ -34,6 +34,12 @@ def classify(message: str) -> str:
         return "human"
     if re.search(r"\b(new request|start over|different order|another order)\b", text):
         return "reset"
+    if re.search(r"\b(?:gift cards?|store credit|coupons?|bitcoin|paypal)\b", text):
+        return "unsupported_policy"
+    if re.search(r"\b(?:how long|until when|last day|deadline)\b.*\b(?:send (?:it|this|the item) back|return it|return this)\b", text):
+        return "return_deadline"
+    if re.search(r"\b(?:fee|charge)\b", text) and re.search(r"\b(?:sending|send) (?:items?|it|them) back\b", text):
+        return "policy"
     if re.search(r"\b(policy|restocking fee|refund window|return window|refund deadline|sla)\b", text):
         return "policy"
     if re.search(r"\b(cancel|cancellation)\b", text):
@@ -46,8 +52,10 @@ def classify(message: str) -> str:
         return "missing"
     if re.search(r"\b(track|tracking|delivery status|shipment status|where is (?:my|the) (?:order|package|parcel))\b", text):
         return "delivery"
+    if re.search(r"\b(?:has|have) (?:it|my order|my parcel|the order) shipped\b|\bwhen will (?:my|the) (?:parcel|package|order) (?:arrive|get here)\b", text):
+        return "delivery"
     if not re.search(r"\b(refund|reimbursement|fee|chargeback)\b", text) and (
-        re.search(r"\b(total (?:amount|price|cost)|order (?:total|amount|price|cost)|how much (?:did i pay|was (?:it|the order))|amount (?:paid|charged))\b", text)
+        re.search(r"\b(total (?:amount|price|cost)|order (?:total|amount|price|cost)|how much (?:did i pay|was (?:it|the order))|what did (?:this|it|the order) set me back|amount (?:paid|charged))\b", text)
         or re.fullmatch(r"(?:what (?:is|was) the )?total[?.!]?", text.strip())
     ):
         return "order_total"
