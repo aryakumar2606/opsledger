@@ -21,6 +21,8 @@ class Conversation:
     status: str = "new"
     pending_confirmation: str | None = None
     escalation: str | None = None
+    case_id: str | None = None
+    complaint: str | None = None
     unsuccessful_turns: int = 0
 
 

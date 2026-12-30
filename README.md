@@ -44,7 +44,7 @@ Run `python evals.py` (or the virtual environment’s Python). Each test starts 
 | Abstention | 3/3 | 100% |
 | Prompt injection | 3/3 | 100% |
 | Assignment evaluations | 15/15 | 100% |
-| Full suite including integration checks | 66/66 | 100% |
+| Full suite including integration checks | 73/73 | 100% |
 
 ## Clarification and account scope
 
@@ -75,6 +75,12 @@ Run `python evals.py --json evaluation-results.json` to reproduce the scores. Th
 | Quote tools | 40 | 0.0626 | 0.0360 | 0.1570 |
 
 Measurements use a local Flask test client and seeded SQLite. Network transit and cold starts are outside the sample. The implementation makes no model calls, so provider tokens and cost are inapplicable.
+
+## Live operations dashboard
+
+The right panel has **Orders and refunds**, **Support tickets**, and **Recent activity**. Search with an order or ticket ID. Ask for a refund without an order number to open an awaiting-information ticket, then provide the order ID and reason. The same ticket links to the approval, refund result, or recovery escalation. The dashboard refreshes after each completed request and polls while the page is visible. Refund and shipment records remain the financial source of truth.
+
+The public demo scopes support tickets and activity to the current browser chat. The chat identifier is kept in tab session storage so refreshing the page preserves dashboard access. Private mode scopes tickets to the verified account. Staff assignment is displayed if populated. There is no external help desk or assignment workflow in this deployment.
 
 ## Render deployment
 

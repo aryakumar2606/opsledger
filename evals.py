@@ -592,6 +592,112 @@ class ClarificationChecks(unittest.TestCase):
             self.assertIsNone(service.refund_status(db, key))
 
 
+class DashboardChecks(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        app.config.update(TESTING=True, DB=str(Path(folder.name) / "dashboard.sqlite3"))
+        initialize()
+        self.client = app.test_client()
+        self.session = "dashboard-case"
+
+    def ask(self, message, chaos=False):
+        return self.client.post("/api/chat", json={"session": self.session, "message": message, "chaos": chaos}).json
+
+    def dashboard(self, session=None):
+        return self.client.get("/api/dashboard", headers={"X-Ops-Session": session or self.session}).json
+
+    def order(self, id):
+        return next(row for row in self.client.get("/api/orders",
+                    headers={"X-Ops-Session": self.session}).json if row["id"] == id)
+
+    def resolve(self, quote, action="confirm"):
+        return self.client.post(f"/api/{action}", json={"session": self.session, "key": quote["approval"]["key"]})
+
+    def test_complaint_clarification_and_order_link_are_same_case(self):
+        complaint = self.ask("Customer wants a refund for a USB drive.")
+        case = complaint["case_id"]
+        self.assertIn(case, complaint["message"])
+        self.assertEqual(self.dashboard()["tickets"][0]["status"], "Awaiting Information")
+        self.assertIsNone(self.dashboard()["tickets"][0]["order_id"])
+        self.assertEqual(self.ask("Customer wants a refund for a USB drive.")["case_id"], case)
+        self.assertEqual(self.ask("ORD-106")["case_id"], case)
+        ticket = self.dashboard()["tickets"][0]
+        self.assertEqual((ticket["status"], ticket["order_id"], ticket["account_id"]),
+                         ("Under Review", "ORD-106", 2))
+        self.assertEqual(len(self.dashboard()["tickets"]), 1)
+        self.assertEqual(self.dashboard("other-conversation")["tickets"], [])
+
+    def test_refund_quote_post_and_replay_are_synchronized_and_idempotent(self):
+        quote = self.ask("Refund ORD-101 because I changed my mind")
+        case = quote["case_id"]
+        before = self.order("ORD-101")
+        self.assertEqual((before["ticket_id"], before["proposed_cents"], before["refund_status"]),
+                         (case, 8500, "Approval pending"))
+        self.assertIsNone(before["refund"])
+        self.assertEqual(self.dashboard()["tickets"][0]["status"], "Awaiting Approval")
+        self.assertEqual(self.resolve(quote).json["status"], "success")
+        self.assertEqual(self.resolve(quote).json["status"], "success")
+        self.assertEqual(self.order("ORD-101")["refund"], 8500)
+        self.assertEqual(self.dashboard()["tickets"][0]["status"], "Resolved")
+        commits = [event for event in self.dashboard()["activity"] if event["kind"] == "Refund recorded"]
+        self.assertEqual(len(commits), 1)
+        self.assertTrue(commits[0]["transaction_id"].startswith("REF-"))
+        with service.database() as db:
+            ledger = db.execute("SELECT cents FROM refunds WHERE order_id='ORD-101'").fetchone()
+            self.assertEqual(ledger["cents"], self.order("ORD-101")["refund"])
+
+    def test_cancellation_keeps_case_without_financial_change(self):
+        quote = self.ask("Refund ORD-101 because I changed my mind")
+        self.assertEqual(self.resolve(quote, "cancel").json["status"], "cancelled")
+        self.assertEqual(self.order("ORD-101")["refund_status"], "Cancelled")
+        self.assertIsNone(self.order("ORD-101")["refund"])
+        self.assertEqual(self.dashboard()["tickets"][0]["id"], quote["case_id"])
+        self.assertIn("Approval cancelled", [e["kind"] for e in self.dashboard()["activity"]])
+
+    def test_failed_write_marks_dashboard_without_creating_refund(self):
+        quote = self.ask("Refund ORD-101 because I changed my mind")
+        with service.database() as db:
+            db.executescript("""CREATE TRIGGER reject_refund BEFORE INSERT ON refunds
+                                BEGIN SELECT RAISE(ABORT, 'test failure'); END;""")
+        with self.assertLogs(app.logger, level="ERROR"):
+            self.assertEqual(self.resolve(quote).status_code, 503)
+        self.assertEqual(self.order("ORD-101")["refund_status"], "Failed")
+        self.assertIsNone(self.order("ORD-101")["refund"])
+        self.assertIn("Refund attempt failed", [e["kind"] for e in self.dashboard()["activity"]])
+
+    def test_timeout_escalates_same_case_and_records_retries(self):
+        quote = self.ask("Refund ORD-106 because I changed my mind", chaos=True)
+        outcome = self.resolve(quote).json
+        self.assertEqual(outcome["status"], "escalated")
+        self.assertIn(quote["case_id"], outcome["message"])
+        ticket = self.dashboard()["tickets"][0]
+        self.assertEqual((ticket["id"], ticket["status"], ticket["escalation_reason"]),
+                         (quote["case_id"], "Escalated", "refund_timeout"))
+        row = self.order("ORD-106")
+        self.assertEqual((row["shipment"], row["refund"], row["refund_status"]), ("pending", None, "Escalated"))
+        attempts = [e for e in self.dashboard()["activity"] if e["detail"].startswith("Attempt ")]
+        self.assertEqual(len(attempts), 3)
+
+    def test_fraud_escalation_is_persisted_and_visible(self):
+        reply = self.ask("Refund ORD-107 because I got the wrong item")
+        ticket = self.dashboard()["tickets"][0]
+        self.assertEqual((ticket["id"], ticket["order_id"], ticket["escalation_reason"]),
+                         (reply["ticket"]["id"], "ORD-107", "fraud_review"))
+        self.assertEqual(ticket["status"], "Escalated")
+        self.assertIsNone(self.order("ORD-107")["refund"])
+
+    def test_policy_lookup_leaves_existing_financial_records_unchanged(self):
+        def ledger():
+            with service.database() as db:
+                return [tuple(row) for row in db.execute("SELECT * FROM refunds ORDER BY order_id")]
+        before = ledger()
+        self.ask("What is the EU refund window?")
+        self.ask("Would I get a full refund for ORD-101?")
+        self.assertEqual(ledger(), before)
+        self.assertEqual(self.dashboard()["tickets"], [])
+
+
 class RetrievalChecks(unittest.TestCase):
     question = "What is the EU refund window?"
 

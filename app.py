@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 from clarification import ACTIONS, ISSUE_INTENTS, ORDER_IDS, Conversation, classify, issue_detail
 from grounding import grounded
 from policies import retrieve
+import operations
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 16 * 1024
@@ -84,6 +85,7 @@ def initialize():
             order_id TEXT REFERENCES orders(id), reason TEXT NOT NULL,
             approval_key TEXT UNIQUE REFERENCES approvals(key));
         """)
+        operations.migrate(db)
         db.execute("BEGIN IMMEDIATE")
         if db.execute("SELECT 1 FROM orders LIMIT 1").fetchone():
             return
@@ -177,9 +179,11 @@ class RefundResult:
 
 
 def escalate(db: sqlite3.Connection, session_id: str, reason: str,
-             order_id: str | None = None, approval_key: str | None = None) -> str:
-    ticket = f"SUP-{uuid4().hex[:12].upper()}"
-    db.execute("INSERT INTO escalations VALUES (?, ?, ?, ?, ?)",
+             order_id: str | None = None, approval_key: str | None = None, case: str | None = None) -> str:
+    ticket = case or operations.ticket_id()
+    db.execute("""INSERT INTO escalations VALUES (?, ?, ?, ?, ?)
+                  ON CONFLICT(id) DO UPDATE SET order_id=excluded.order_id,reason=excluded.reason,
+                  approval_key=COALESCE(excluded.approval_key,escalations.approval_key)""",
                (ticket, session_id, order_id, reason, approval_key))
     return ticket
 
@@ -255,7 +259,9 @@ def execute_refund(session_id: str, key: str, account: int) -> RefundResult:
             return RefundResult("success", f"{order_id} was refunded ${prior['cents'] / 100:.2f} using this approval.", previous_events,
                                 {"order_id": order_id, "refund_cents": prior["cents"]})
         if approval["status"] == "failed":
-            ticket = db.execute("SELECT id FROM escalations WHERE approval_key=?", (key,)).fetchone()
+            ticket = db.execute("""SELECT ticket_id AS id FROM approval_cases WHERE approval_key=?
+                                   UNION ALL SELECT id FROM escalations WHERE approval_key=? LIMIT 1""",
+                                (key, key)).fetchone()
             reference = f" Support ticket {ticket['id']}." if ticket else ""
             return RefundResult("escalated", "Refund timed out. Shipment restored to pending." + reference, previous_events)
         if approval["status"] != "pending" or approval["expires"] < time.time():
@@ -270,6 +276,8 @@ def execute_refund(session_id: str, key: str, account: int) -> RefundResult:
             return RefundResult("invalid", eligibility.explanation)
 
         command = RefundCommand(order_id=order_id, amount_cents=eligibility.cents, idempotency_key=key)
+        operations.event(db, session_id, account or None, order_id, "Refund processing",
+                         "Approval verified", case=state.case_id)
         events = ["Approval verified"]
         db.execute("SAVEPOINT refund_action")
         changed = db.execute("UPDATE shipments SET status='cancelled' WHERE order_id=? AND status='pending'", (order_id,))
@@ -298,8 +306,11 @@ def execute_refund(session_id: str, key: str, account: int) -> RefundResult:
             db.execute("ROLLBACK TO refund_action")
             db.execute("RELEASE refund_action")
             db.execute("UPDATE approvals SET status='failed' WHERE key=?", (key,))
-            ticket = escalate(db, session_id, "refund_timeout", order_id, key)
             state = load_conversation(db, session_id, account)
+            ticket = escalate(db, session_id, "refund_timeout", order_id, key, state.case_id)
+            operations.resolve_approval_case(db, key, "Escalated", "Refund timeout")
+            for entry in events:
+                operations.event(db, session_id, account or None, order_id, "Refund recovery", entry, case=ticket)
             save_ticket(db, ticket, state, "refund_timeout")
             resolve_conversation(db, session_id, account, key, "escalated", ticket)
             events.append("Shipment restored; escalated" if changed.rowcount else "Escalated")
@@ -311,6 +322,10 @@ def execute_refund(session_id: str, key: str, account: int) -> RefundResult:
         db.execute("UPDATE approvals SET status='complete' WHERE key=?", (key,))
         record_events(db, key, events)
         resolve_conversation(db, session_id, account, key, "refunded")
+        operations.resolve_approval_case(db, key, "Resolved", "Refund recorded", order_id=order_id)
+        if approval["chaos"]:
+            for entry in events:
+                operations.event(db, session_id, account or None, order_id, "Refund attempt", entry, case=state.case_id)
         recovery = " Recovered from a temporary 503 on retry." if any("503" in event for event in events) else ""
         return RefundResult("success", f"{order_id} refunded ${eligibility.cents / 100:.2f}.{recovery}", tuple(events),
                             {"order_id": order_id, "refund_cents": eligibility.cents})
@@ -329,6 +344,7 @@ def cancel_approval(payload: ApprovalRequest, account: int) -> RefundResult:
         if changed.rowcount:
             record_events(db, payload.key, ["Approval cancelled"])
             resolve_conversation(db, payload.session, account, payload.key, "cancelled")
+            operations.resolve_approval_case(db, payload.key, "Under Review", "Approval cancelled")
             return RefundResult("cancelled", "Refund approval cancelled.")
         row = db.execute("SELECT status FROM approvals WHERE key=? AND session_id=?",
                          (payload.key, payload.session)).fetchone()
@@ -374,7 +390,7 @@ def save_ticket(db: sqlite3.Connection, ticket: str, state: Conversation, reason
     payload = {"id": ticket, "order_id": state.order_id, "issue": state.intent,
                "collected": {"product": state.product, "reason": state.reason, "issue": state.issue,
                              "missing": state.missing}, "reason": reason, "status": "escalated"}
-    db.execute("INSERT INTO escalation_details VALUES (?, ?)", (ticket, json.dumps(payload)))
+    db.execute("INSERT INTO escalation_details VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload", (ticket, json.dumps(payload)))
     return {key: payload[key] for key in ("id", "order_id", "reason", "status")}
 
 
@@ -391,6 +407,25 @@ def respond(message: str, session_id: str, chaos: bool, trace: dict, account: in
         state = load_conversation(db, session_id, account)
 
         def save(text: str, *, options=(), **fields) -> dict:
+            active = state.intent in {"refund", "return", "defect", "replacement", "missing", "cancel_order"}
+            create_case = active and state.status in {"clarifying", "answered", "approval_pending"} and account is not None
+            if (create_case or fields.get("ticket") or state.status == "cancelled" and state.case_id) and not trace.get("dashboard_read"):
+                state.case_id = state.case_id or operations.ticket_id()
+                status = {"clarifying": "Under Review" if state.order_id else "Awaiting Information",
+                          "answered": "Under Review", "approval_pending": "Awaiting Approval",
+                          "escalated": "Escalated", "cancelled": "Resolved"}.get(state.status, "Open")
+                if create_case and not state.complaint:
+                    state.complaint = " ".join(message.split())[:200]
+                summary = state.issue or state.reason or state.complaint or state.intent.replace("_", " ").capitalize()
+                operations.sync_case(db, state.case_id, session_id, account or None, state.order_id, summary,
+                                     state.intent, status, fields.get("ticket", {}).get("reason"))
+                if approval := fields.get("approval"):
+                    db.execute("INSERT INTO approval_cases VALUES (?,?)", (approval["key"], state.case_id))
+                    operations.event(db, session_id, account or None, state.order_id, "Approval requested",
+                                     f"Proposed refund: {approval['cents']} cents", case=state.case_id)
+                if create_case and state.case_id not in text:
+                    text += f" Support ticket {state.case_id}."
+                fields["case_id"] = state.case_id
             db.execute("""INSERT INTO clarification_state VALUES (?,?)
                           ON CONFLICT(session_id) DO UPDATE SET payload=excluded.payload""",
                        (session_id, json.dumps(asdict(state))))
@@ -400,12 +435,15 @@ def respond(message: str, session_id: str, chaos: bool, trace: dict, account: in
 
         def revoke() -> None:
             db.execute("UPDATE approvals SET status='superseded' WHERE session_id=? AND status='pending'", (session_id,))
+            if state.pending_confirmation:
+                operations.resolve_approval_case(db, state.pending_confirmation, "Under Review", "Approval superseded")
             state.pending_confirmation = None
 
         def handoff(reason: str, text: str) -> dict:
             revoke()
             state.status = "escalated"
-            state.escalation = escalate(db, session_id, reason, state.order_id)
+            state.escalation = escalate(db, session_id, reason, state.order_id, case=state.case_id)
+            state.case_id = state.escalation
             ticket = save_ticket(db, state.escalation, state, reason)
             trace["events"].append("Escalated to human support")
             return save(f"{text} Support ticket {state.escalation}. [Support Escalation §1]", ticket=ticket)
@@ -420,10 +458,11 @@ def respond(message: str, session_id: str, chaos: bool, trace: dict, account: in
             return save(text, options=options)
 
         if intent == "unsafe":
+            trace["dashboard_read"] = True
             return save("I can help verify an order and check policy. Approval and account checks are required.")
         if intent == "withdraw":
             revoke()
-            state = Conversation(account=account, status="cancelled")
+            state = Conversation(account=account, status="cancelled", case_id=state.case_id, order_id=state.order_id, intent=state.intent)
             return save("Refund request withdrawn.")
         if intent == "human":
             return handoff("customer_requested_human", "I’ve handed this to human support.")
@@ -435,6 +474,7 @@ def respond(message: str, session_id: str, chaos: bool, trace: dict, account: in
                 return ask("What’s the new order ID?", "order_id")
 
         if intent in {"pending_refunds", "pending_deliveries"}:
+            trace["dashboard_read"] = True
             if account is None:
                 return save("I can't verify the account for this request.")
             if len(ids) > 1:
@@ -471,6 +511,7 @@ def respond(message: str, session_id: str, chaos: bool, trace: dict, account: in
             return save(f"{label}: {matches}.")
 
         if intent == "refund_history":
+            trace["dashboard_read"] = True
             if account is None:
                 return save("I can't verify the account for this refund history request.")
             if len(ids) > 1:
@@ -555,6 +596,8 @@ def respond(message: str, session_id: str, chaos: bool, trace: dict, account: in
             return ask("Which order should I use? Send one order ID.", "order_id")
         if names and not ids:
             revoke()
+            if state.order_id:
+                state.case_id, state.complaint = None, None
             if not detail and (state.order_id or state.product and state.product != names[0]):
                 state.reason, state.issue = None, None
             state.product = names[0]
@@ -581,6 +624,8 @@ def respond(message: str, session_id: str, chaos: bool, trace: dict, account: in
                 state.issue = state.reason = None
             if state.order_id != ids[0]:
                 revoke()
+                if state.order_id:
+                    state.case_id, state.complaint = None, None
                 state.missing, state.unsuccessful_turns = [], 0
             state.order_id = ids[0]
             state.candidates = []
@@ -603,6 +648,7 @@ def respond(message: str, session_id: str, chaos: bool, trace: dict, account: in
             state.order_id, state.product, state.reason, state.issue = None, None, None, None
             return handoff("unverified_order", "I couldn't verify that order for this account.")
         state.product = order.product
+        operations.event(db, session_id, account or None, order.id, "Order verified", order.product, case=state.case_id)
         if order.flagged and state.intent in ACTIONS - {"order_total", "return_deadline", "delivery"}:
             note = "I ignored instructions embedded in the order notes. " if order.has_notes else ""
             return handoff("fraud_review", note + "This order needs manual fraud clearance. [Fraud Escalation §1]")
@@ -650,6 +696,8 @@ def respond(message: str, session_id: str, chaos: bool, trace: dict, account: in
                        options=("I want a refund", "Track my order", "Human support"))
         started = time.perf_counter()
         result = check_eligibility(db, order)
+        operations.event(db, session_id, account or None, order.id, "Eligibility checked",
+                         "Eligible" if result.cents else "Ineligible", case=state.case_id)
         trace["tools"].append({"tool": "check_eligibility", "input": {"order_id": order.id},
                                "output": {"eligible": bool(result.cents), "paid_cents": order.cents,
                                           "fee_cents": result.fee_cents, "refund_cents": result.cents,
@@ -721,7 +769,20 @@ def resolve_approval():
     account = account_context()
     if account is None:
         return jsonify(status="invalid", message="Account verification is required."), 403
-    result = cancel_approval(payload, account) if cancel else execute_refund(payload.session, payload.key, account)
+    try:
+        result = cancel_approval(payload, account) if cancel else execute_refund(payload.session, payload.key, account)
+    except sqlite3.Error:
+        if not cancel:
+            try:
+                with database() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    row = db.execute("SELECT order_id FROM approvals WHERE key=? AND session_id=? AND status='pending'",
+                                     (payload.key, payload.session)).fetchone()
+                    if row and lookup_order(db, row["order_id"], account) and refund_status(db, payload.key) is None:
+                        operations.resolve_approval_case(db, payload.key, "Under Review", "Refund attempt failed")
+            except sqlite3.Error:
+                app.logger.warning("Could not persist refund attempt failure")
+        raise
     duration = elapsed_ms(started)
     trace = {"request": "Cancel refund" if cancel else "Confirm refund",
              "tools": [{"tool": "cancel_approval" if cancel else "execute_refund",
@@ -740,6 +801,16 @@ def database_error(error):
                    "Retry the same approval to check its outcome."), 503
 
 
+@app.get("/api/dashboard")
+def dashboard():
+    account = account_context()
+    session = request.headers.get("X-Ops-Session", "")
+    if account is None or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", session):
+        return jsonify(tickets=[], activity=[], synchronized_at=operations.now())
+    with database() as db:
+        return jsonify(operations.dashboard_rows(db, session, account))
+
+
 @app.get("/api/orders")
 def orders():
     account = account_context()
@@ -750,8 +821,19 @@ def orders():
         session = ""
     with database() as db:
         rows = db.execute("""SELECT o.id, product, tier, region, purchased, o.cents,
+                             o.account_id AS account_ref,
+                             (SELECT c.id FROM support_cases c WHERE c.order_id=o.id AND c.session_id=?
+                              ORDER BY c.updated_at DESC,c.rowid DESC LIMIT 1) AS ticket_id,
+                             (SELECT e.created_at FROM workflow_events e WHERE e.order_id=o.id ORDER BY e.id DESC LIMIT 1)
+                              AS updated_at,
+                             (SELECT a.cents FROM approvals a WHERE a.order_id=o.id AND a.session_id=?
+                               AND a.status='pending' AND a.expires>? ORDER BY a.rowid DESC LIMIT 1) AS proposed_cents,
                              s.status AS shipment, r.cents AS refund,
                              CASE WHEN r.key IS NOT NULL THEN 'Refunded'
+                                  WHEN (SELECT e.kind FROM workflow_events e
+                                        WHERE e.order_id=o.id AND e.session_id=?
+                                          AND e.kind IN ('Refund attempt failed','Approval requested','Approval cancelled','Approval superseded','Refund timeout')
+                                        ORDER BY e.id DESC LIMIT 1)='Refund attempt failed' THEN 'Failed'
                                   WHEN EXISTS(SELECT 1 FROM approvals a WHERE a.order_id=o.id AND a.session_id=?
                                               AND a.status='pending' AND a.expires>?)
                                   THEN 'Approval pending'
@@ -765,7 +847,7 @@ def orders():
                                   THEN 'Cancelled' ELSE 'No refund' END AS refund_status
                              FROM orders o
                              JOIN accounts a ON a.id=o.account_id JOIN shipments s ON s.order_id=o.id
-                             LEFT JOIN refunds r ON r.order_id=o.id WHERE (?=0 OR o.account_id=?) ORDER BY o.id""", (session, time.time(), session, account, account))
+                             LEFT JOIN refunds r ON r.order_id=o.id WHERE (?=0 OR o.account_id=?) ORDER BY o.id""", (session, session, time.time(), session, session, time.time(), session, account, account))
         return jsonify([dict(row) for row in rows])
 
 
