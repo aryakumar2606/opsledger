@@ -1,3 +1,6 @@
+import re
+from dataclasses import dataclass
+
 # Each entry is an independently searchable operational document.
 POLICIES = {
     "Refund Policy §1": (
@@ -10,7 +13,7 @@ POLICIES = {
     ),
     "Defective Goods Addendum §1": (
         "defect defective broken restocking fee refund window",
-        "Effective December 1, 2026, defective-item returns qualify through day 60 and incur no restocking fee. This supersedes Refund Policy §§1–2 for covered purchases."
+        "For purchases on or after December 1, 2026, defective-item returns qualify through day 60 and incur no restocking fee. This supersedes Refund Policy §§1–2 for covered purchases."
     ),
     "Account Tier Rules §1": (
         "enterprise tier restocking fee refund",
@@ -46,17 +49,38 @@ POLICIES = {
     ),
 }
 
-import re
+
+@dataclass(frozen=True)
+class Evidence:
+    citation: str
+    text: str
+    score: int
+
+    @property
+    def quote(self) -> str:
+        return f"{self.text} [{self.citation}]"
 
 
-def search(question: str) -> list[str]:
+def retrieve(question: str) -> list[Evidence]:
     words = set(re.findall(r"[a-z]+", question.lower()))
-    scores = {
-        citation: len(words.intersection(keywords.split()))
-        for citation, (keywords, _) in POLICIES.items()
-    }
-    best = max(scores.values())
-    if best < 2 and not words.intersection({"warranty", "sla", "fraud"}):
+    if words & {"bitcoin", "currency", "currencies", "gift", "coupon", "coupons",
+                "paypal", "hours", "weekends", "international", "tax", "taxes"}:
         return []
-    return [f"{POLICIES[key][1]} [{key}]" for key, score in scores.items()
-            if score == best and score > 0]
+    # For conflicting rules, include the base section and the applicable override.
+    base_window, base_fee = "Refund Policy §1", "Refund Policy §2"
+    window = words & {"window", "deadline", "days", "long", "late"}
+    fee = words & {"restocking", "fee", "fees"}
+    matches = []
+    if words & {"defect", "defective", "broken"} and (window or fee or words & {"refund", "return"}):
+        matches = [base_window, base_fee, "Defective Goods Addendum §1"]
+    elif "enterprise" in words and fee:
+        matches = [base_fee, "Account Tier Rules §1"]
+    elif words & {"eu", "european"} and (window or words & {"refund", "return"}):
+        matches = [base_window, "Regional Exceptions §1"]
+    scores = {key: len(words.intersection(keywords.split())) for key, (keywords, _) in POLICIES.items()}
+    if not matches:
+        best = max(scores.values())
+        if best < 2 and not words.intersection({"warranty", "sla", "fraud"}):
+            return []
+        matches = [key for key, score in scores.items() if score == best and score > 0]
+    return [Evidence(key, POLICIES[key][1], scores[key]) for key in matches]

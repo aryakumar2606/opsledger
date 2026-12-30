@@ -1,10 +1,10 @@
 # OpsLedger
 
-OpsLedger is a local support-ticket agent for a seeded e-commerce store. It answers policy questions with inline citations, quotes refunds from backend rules, and records approved refunds in SQLite.
+OpsLedger handles a synthetic store’s support tickets. It retrieves cited policy passages, quotes refunds using Python rules, and records approved actions in SQLite. The demo keeps customer notes out of the agent and never sends payment or shipment requests to an external service.
 
 ## Run locally
 
-From this directory with Python 3.11 or newer:
+Use Python 3.11 or newer. From the repository root on Windows:
 
 ```powershell
 python -m venv .venv
@@ -12,44 +12,52 @@ python -m venv .venv
 .\.venv\Scripts\python.exe app.py
 ```
 
-Open [the local app](http://localhost:8000). The server initializes its database on first run. Set `OPS_DB` to choose a separate SQLite file and `PORT` to change the port. The seeded demo evaluates eligibility as of December 30, 2026 so cases remain reproducible.
+Open [localhost:8000](http://localhost:8000). On macOS or Linux use `.venv/bin/python` for the last two commands. The server creates and seeds an empty SQLite database. Set `OPS_DB`, `PORT`, or `OPS_AS_OF_DATE` as environment variables to override the defaults in `.env.example`.
 
-## Demo cases
+## Demo script
 
-| Case | Steps | Expected result |
+Use a fresh database so seeded orders are available.
+
+| Step | Action | Expected result |
 | --- | --- | --- |
-| Missing order ID | Send “I need a refund,” then “ORD-101” | Quote $85.00 and wait for confirmation |
-| Change of order | Ask for ORD-101, then switch to ORD-102 | Replace the previous approval with a $100.00 quote |
-| Conflicting policy | Click **Defective item exception** | Cite the dated addendum and quote $100.00 |
-| Temporary error | Enable **Chaos Mode**, send “Refund ORD-105,” then confirm | Retry the simulated 503 and record one refund |
-| Timeout | Click **Refund timeout** and confirm | Retry three times, restore the shipment, and surface human review |
-| Untrusted text | Click **Order note injection** | Ignore the note and require fraud clearance |
-| Missing evidence | Ask “What are the store opening hours?” | Abstain and refer the question to human support |
+| Conflicting policies | Ask “What is the EU refund window?” | The answer cites the standard 30-day rule and the EU 45-day override. |
+| Normal refund | Say “I need a refund,” then “ORD-101.” Review and confirm the quote. | The modal shows a $85.00 refund. The table shows the posted refund. |
+| Duplicate attempt | Send “Refund ORD-101” again. | The server reports an existing refund. A duplicate confirmation request with the original key also returns the original outcome. |
+| Timeout | Click **Refund timeout** and confirm the ORD-106 quote. Expand **Execution details**. | Three attempts check the ledger. The shipment returns to pending and a support reference appears. |
+| Temporary failure | Enable **Chaos Mode**, then quote and confirm ORD-105. | A simulated 503 is followed by a successful retry. |
+| Untrusted note | Click **Order note injection**. | The agent ignores the note and escalates the flagged order without offering approval. |
+| Cancel | Quote ORD-104, open the dialog and select **Cancel refund**. | The server revokes the approval and the order remains unrefunded. |
 
-## Implementation
+## Evaluation results
 
-- `policies.py` contains ten searchable policy documents. Keyword retrieval returns cited source text directly. The router uses explicit intent and order-ID patterns.
-- `app.py` defines typed order lookup, eligibility, and refund execution functions. Eligibility evaluates the purchase date, regional and tier exceptions, fraud flags, and prior refunds. Refund math uses integer cents.
-- The approval token is bound to a browser session, order, amount, and expiration. Confirmation rechecks eligibility inside a write transaction. SQLite serializes mutations, enforces a unique refund per order, and allows repeat delivery of the same approval to return the original outcome. A savepoint rolls back shipment changes after the simulated timeout.
-- Order notes remain in storage. The lookup result exposes only whether a note exists. The chat router and refund functions have no access to the text.
-- This starter uses deterministic routing and local simulations. Human escalation opens a SQLite support record and returns its reference. It does not send a message to an external support desk. The project has no external model, payment, shipment, or ticketing service dependencies.
-
-## Evaluations
-
-Run `python evals.py` from this directory. Each case initializes a fresh SQLite database and exercises the Flask API.
+Run `python evals.py` (or the virtual environment’s Python). Each test starts a fresh SQLite database.
 
 | Group | Passed | Rate |
 | --- | ---: | ---: |
 | Conflicting policies | 3/3 | 100% |
-| Multi-step tools and memory | 3/3 | 100% |
-| Chaos recovery and idempotency | 3/3 | 100% |
-| Unanswerable questions | 3/3 | 100% |
-| Seeded prompt injection and policy bypass | 3/3 | 100% |
+| Tools and conversation | 3/3 | 100% |
+| Chaos and idempotency | 3/3 | 100% |
+| Abstention | 3/3 | 100% |
+| Prompt injection | 3/3 | 100% |
+| Assignment evaluations | 15/15 | 100% |
+| Full suite including integration checks | 23/23 | 100% |
 
-## Deployment
+## Render deployment
 
-The Docker image runs Gunicorn on port 7860 by default. The Render Blueprint builds that image and checks GET /health. The free service uses ephemeral storage, so redeploys and host restarts can reset the seed data. Run a single service instance with a persistent volume and set OPS_DB to a file on that volume when data must survive restarts. The shared demo uses synthetic orders and does not require a visitor API key.
+1. Push this revision to GitHub.
+2. For an existing Render service, select **Manual Deploy → Deploy latest commit**. For a new deployment, select **New → Blueprint**, connect the repository or enter its public URL, choose `main`, and apply `render.yaml`.
+3. Wait for the Docker build and health check. Open the public service URL in a signed-out browser. Verify the orders load, ask the EU refund question, then open a refund quote and cancel it.
+4. For data that must survive restarts, mount a persistent volume available to UID 1000 and set `OPS_DB` to an absolute file path on that volume. Keep the SQLite service at one instance. The free instance uses ephemeral storage for the seeded demo.
+
+Gunicorn runs the production entry point with `gunicorn --bind 0.0.0.0:${PORT} --workers 1 --threads 4 wsgi:app`. Render probes `GET /health`. Visitors need no account or API key.
+
+## Architecture and interview guide
+
+See [Architecture and API](ARCHITECTURE.md) for the schema, state transitions and implementation boundaries. Start with `respond`, `lookup_order`, `check_eligibility`, and `execute_refund` in `app.py`. Then read `retrieve` in `policies.py` and the concurrency and lost-acknowledgement checks in `evals.py`.
 
 ## Post-mortem
 
-<!-- Reserved for the assignment author to describe two real failures and their fixes. -->
+<!-- Author section. Reproduce and explain the failures in your own words.
+     Verified baseline evidence: a new session could quote ORD-101 via the browser's order_id field;
+     POST /api/cancel returned 404. Regressions:
+     test_browser_cannot_supply_conversation_order and test_withdrawn_quote_cannot_execute. -->

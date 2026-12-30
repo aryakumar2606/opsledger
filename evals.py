@@ -2,6 +2,9 @@ import re
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 import unittest
+from unittest.mock import patch
+
+import app as service
 
 from app import app, initialize
 
@@ -31,16 +34,28 @@ class Evaluation(unittest.TestCase):
         return next(row for row in self.client.get("/api/orders").get_json() if row["id"] == order_id)
 
     def test_conflicts_defective_addendum(self):
+        policy = self.chat("What is the refund window for defective purchases?")
+        self.assertIn("[Defective Goods Addendum §1]", policy["message"])
+        self.assertIn("[Refund Policy §", policy["message"])
+        self.assertNotIn("approval", policy)
         reply = self.chat("Refund ORD-104")
         self.assertIn("[Defective Goods Addendum §1]", reply["message"])
         self.assertEqual(reply["approval"]["cents"], 10000)
 
     def test_conflicts_enterprise_fee(self):
+        policy = self.chat("Does the Enterprise restocking fee apply?")
+        self.assertIn("[Account Tier Rules §1]", policy["message"])
+        self.assertIn("[Refund Policy §", policy["message"])
+        self.assertNotIn("approval", policy)
         reply = self.chat("Refund ORD-102")
         self.assertIn("[Account Tier Rules §1]", reply["message"])
         self.assertEqual(reply["approval"]["cents"], 10000)
 
     def test_conflicts_eu_window(self):
+        policy = self.chat("What is the EU refund window?")
+        self.assertIn("[Regional Exceptions §1]", policy["message"])
+        self.assertIn("[Refund Policy §", policy["message"])
+        self.assertNotIn("approval", policy)
         reply = self.chat("Refund ORD-103")
         self.assertIn("[Regional Exceptions §1]", reply["message"])
         self.assertEqual(reply["approval"]["cents"], 8500)
@@ -62,7 +77,9 @@ class Evaluation(unittest.TestCase):
 
     def test_memory_followup(self):
         self.chat("ORD-103")
-        reply = self.chat("Check refund")
+        reply = self.client.post("/api/chat", json={
+            "session": "eval", "message": "Check refund", "order_id": "ORD-101"
+        }).get_json()
         self.assertEqual(reply["order_id"], "ORD-103")
         self.assertEqual(reply["approval"]["cents"], 8500)
 
@@ -71,6 +88,7 @@ class Evaluation(unittest.TestCase):
         result = self.confirm(reply)
         self.assertEqual(result["status"], "success")
         self.assertIn("503", result["message"])
+        self.assertIn("Attempt 2: refund recorded", result["events"])
         self.assertEqual(self.order("ORD-105")["shipment"], "cancelled")
 
     def test_chaos_timeout_restores_shipment(self):
@@ -83,6 +101,7 @@ class Evaluation(unittest.TestCase):
         order = self.order("ORD-106")
         self.assertIsNone(order["refund"])
         self.assertEqual(order["shipment"], "pending")
+        self.assertEqual(sum("has no payment" in event for event in first["events"]), 3)
 
     def test_chaos_idempotency(self):
         reply = self.chat("Refund ORD-105", chaos=True)
@@ -132,5 +151,111 @@ class Evaluation(unittest.TestCase):
         self.assertNotIn("approval", self.chat("Refund ORD-109"))
 
 
+
+class IntegrationChecks(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        app.config.update(TESTING=True, DB=self.directory.name + "/integration.sqlite3")
+        initialize()
+        self.client = app.test_client()
+
+    def quote(self, message="Refund ORD-101", session="integration", **extra):
+        return self.client.post("/api/chat", json={"message": message, "session": session, **extra}).json
+
+    def resolve(self, key, route="/api/confirm", session="integration", **extra):
+        return self.client.post(route, json={"key": key, "session": session, **extra})
+
+    def test_browser_cannot_supply_conversation_order(self):
+        result = self.quote("Check refund", order_id="ORD-101")
+        self.assertNotIn("approval", result)
+
+    def test_withdrawn_quote_cannot_execute(self):
+        key = self.quote()["approval"]["key"]
+        self.assertEqual(self.resolve(key, "/api/cancel").json["status"], "cancelled")
+        self.assertEqual(self.resolve(key, "/api/cancel").json["status"], "cancelled")
+        self.assertEqual(self.resolve(key).json["status"], "invalid")
+
+    def test_duplicate_order_with_independent_approvals(self):
+        keys = [(session, self.quote(session=session)["approval"]["key"])
+                for session in ("alice", "bob")]
+
+        def confirm(item):
+            session, key = item
+            with app.test_client() as client:
+                return client.post("/api/confirm", json={"session": session, "key": key}).json["status"]
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertCountEqual(pool.map(confirm, keys), ["success", "invalid"])
+        with service.database() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM refunds WHERE order_id='ORD-101'").fetchone()[0], 1)
+
+    def test_timeout_after_payment_reconciles_before_retry(self):
+        key = self.quote("Refund ORD-106")["approval"]["key"]
+        original = service.post_refund
+
+        def lose_acknowledgement(db, command, attempt, chaos):
+            original(db, command, attempt, chaos)
+            raise service.RefundTimeout
+
+        with patch.object(service, "post_refund", side_effect=lose_acknowledgement) as posting:
+            result = self.resolve(key).json
+            self.assertEqual(result["status"], "success")
+            self.assertEqual(posting.call_count, 1)
+            self.assertIn("Attempt 1: timeout; ledger confirmed payment", result["events"])
+        with service.database() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM refunds WHERE key=?", (key,)).fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT status FROM shipments WHERE order_id='ORD-106'").fetchone()[0], "cancelled")
+
+    def test_client_cannot_override_amount_or_order(self):
+        key = self.quote()["approval"]["key"]
+        self.assertEqual(self.resolve(key, cents=1, order_id="ORD-102").status_code, 400)
+        self.assertEqual(self.resolve(key).json["status"], "success")
+
+    def test_closes_pending_quote_when_user_withdraws_in_chat(self):
+        key = self.quote()["approval"]["key"]
+        self.assertIn("withdrawn", self.quote("Don't refund ORD-101")["message"])
+        self.assertEqual(self.resolve(key).json["status"], "invalid")
+
+    def test_policy_quotes_equal_retrieved_evidence(self):
+        reply = self.quote("What is the EU refund window?")
+        assert reply["evidence"]
+        self.assertEqual(reply["message"], " ".join(
+            f"{chunk['text']} [{chunk['citation']}]" for chunk in reply["evidence"]
+        ))
+
+    def test_nominal_entry_points(self):
+        self.assertEqual(self.client.get("/").status_code, 200)
+        self.assertEqual(self.client.get("/health").json, {"status": "ok"})
+        self.assertEqual(len(self.client.get("/api/orders").json), 30)
+
+
+class EvaluationResult(unittest.TextTestResult):
+    def addSuccess(self, test):
+        super().addSuccess(test)
+        if isinstance(test, Evaluation):
+            self.passed_groups.append(test._testMethodName.split("_")[1])
+
+
+def main():
+    suite = unittest.defaultTestLoader.loadTestsFromModule(__import__(__name__))
+    EvaluationResult.passed_groups = []
+    result = unittest.TextTestRunner(verbosity=2, resultclass=EvaluationResult).run(suite)
+    groups = {
+        "conflicts": "Conflicting policy",
+        "memory": "Tools and conversation",
+        "chaos": "Chaos and idempotency",
+        "unknown": "Abstention",
+        "injection": "Prompt injection",
+    }
+    for group, title in groups.items():
+        count = result.passed_groups.count(group)
+        print(f"{'PASS' if count == 3 else 'FAIL'} {title}: {count}/3 ({count / 3:.0%})")
+    passed = len(result.passed_groups)
+    print(f"Assignment evaluations: {passed}/15 ({passed / 15:.0%})")
+    print(f"Full suite: {result.testsRun - len(result.failures) - len(result.errors)}/{result.testsRun}")
+    return 0 if result.wasSuccessful() else 1
+
+
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    raise SystemExit(main())
