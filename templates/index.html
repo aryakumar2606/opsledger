@@ -21,7 +21,12 @@ dialog{width:min(440px,calc(100% - 24px));color:inherit}
 dialog dl{display:grid;grid-template-columns:auto 1fr;gap:7px 14px;margin-top:14px}
 dialog dt{font-weight:600}dialog dd{margin:0;overflow-wrap:anywhere}
 td,th{padding:9px 8px}td:first-child{font-variant-numeric:tabular-nums}
-#trace{margin-top:12px}#trace ul{padding-left:24px}
+#trace{margin-top:12px}#trace ol,#trace ul{padding-left:24px}
+#trace li{margin:6px 0;overflow-wrap:anywhere}#trace code{font-size:.85em}
+.badge{display:inline-block;background:#eff4f0;border-radius:6px;padding:3px 7px;font-size:12px}
+.badge[data-state="Refunded"]{background:#d7eee0;color:#175b40}
+.badge[data-state="Escalated"],.badge[data-state="Failed"]{background:#f9eadb;color:#763d20}
+.badge[data-state="Approval pending"],.badge[data-state="Processing"]{background:#e0ecf4;color:#264d67}
 @media(max-width:950px){main{grid-template-columns:1fr;padding:14px}}
 </style>
 <header><div><h1>OpsLedger</h1><small>Support and refund operations</small></div><label><input type="checkbox" id="chaos"> Chaos Mode</label></header>
@@ -38,7 +43,7 @@ td,th{padding:9px 8px}td:first-child{font-variant-numeric:tabular-nums}
 <button id="withdraw" hidden>Cancel quote</button>
 <p id="chatStatus" role="status"></p>
 <p id="operation" role="status"></p>
-<details id="trace" hidden><summary>Execution details</summary><ul id="events"></ul></details>
+<details id="trace" hidden><summary>Execution details</summary><ol id="events" reversed></ol></details>
 <form id="chat"><input id="message" aria-label="Message" placeholder="Ask a question or enter ORD-101" maxlength="2000" required><button class="primary">Send</button></form>
 </section>
 <section><h2>Orders and refunds</h2><p id="status" role="status"></p><div class="scroll"><table>
@@ -53,7 +58,7 @@ td,th{padding:9px 8px}td:first-child{font-variant-numeric:tabular-nums}
 const get = id => document.getElementById(id);
 const session = [...crypto.getRandomValues(new Uint8Array(24))].map(value => value.toString(16).padStart(2, '0')).join('');
 const money = cents => new Intl.NumberFormat('en-US', {style:'currency', currency:'USD'}).format(cents / 100);
-let pending = null, busy = false;
+let pending = null, processingOrder = null, busy = false;
 function setBusy(value, status = '') {
   busy = value;
   document.querySelectorAll('#chat button, #review, #withdraw, .presets button').forEach(button => {
@@ -66,13 +71,40 @@ function showQuote(value) {
   get('review').hidden = !value;
   get('withdraw').hidden = !value;
 }
-function trace(events) {
-  get('trace').hidden = !events.length;
-  get('events').replaceChildren(...events.map(text => {
-    const item = document.createElement('li');
-    item.textContent = text;
-    return item;
-  }));
+function addTrace(run) {
+  if (!run) return;
+  const item = document.createElement('li');
+  const details = document.createElement('details');
+  const summary = document.createElement('summary');
+  summary.textContent = run.request + ' · ' + run.total_ms + ' ms';
+  details.append(summary);
+  const events = [];
+  if (run.retrieval) {
+    const retrieval = run.retrieval;
+    events.push(retrieval.method + ' retrieval · ' + retrieval.elapsed_ms + ' ms · '
+      + (retrieval.grounded ? 'grounded' : 'abstained'));
+    for (const chunk of retrieval.chunks) {
+      events.push(chunk.chunk_id + ' · ' + chunk.citation + ' · score ' + chunk.score + ' · ' + chunk.text);
+    }
+  }
+  for (const tool of run.tools) {
+    events.push(tool.tool + ' · ' + tool.elapsed_ms + ' ms · '
+      + JSON.stringify(tool.input) + ' → ' + JSON.stringify(tool.output));
+  }
+  events.push(...run.events);
+  const list = document.createElement('ul');
+  for (const event of events) {
+    const line = document.createElement('li');
+    line.textContent = event;
+    list.append(line);
+  }
+  details.append(list);
+  details.open = true;
+  item.append(details);
+  const history = get('events');
+  if (history.firstElementChild) history.firstElementChild.firstElementChild.open = false;
+  history.prepend(item);
+  get('trace').hidden = false;
 }
 function say(text, user = false, status = '') {
   const line = document.createElement('p');
@@ -93,21 +125,28 @@ function say(text, user = false, status = '') {
   line.scrollIntoView({block:'nearest'});
 }
 async function json(url, payload) {
-  const options = {signal:AbortSignal.timeout(12000)};
+  const options = {signal:AbortSignal.timeout(12000), headers:{'X-Ops-Session':session}};
   if (payload) Object.assign(options, {
     method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)
   });
   const response = await fetch(url, options);
-  if (!response.ok) throw new Error('Request failed');
-  return response.json();
+  const body = await response.json();
+  if (!response.ok) throw new Error(body.message || 'Request failed');
+  return body;
 }
 async function refresh() {
   try {
     const rows = await json('/api/orders');
     get('orders').replaceChildren(...rows.map(row => {
       const tr = document.createElement('tr');
-      [row.id, row.product, row.tier, money(row.cents), row.shipment, row.refund === null ? '—' : money(row.refund), row.refund_status]
+      tr.dataset.order = row.id;
+      [row.id, row.product, row.tier, money(row.cents), row.shipment, row.refund === null ? '—' : money(row.refund)]
         .forEach(value => tr.insertCell().textContent = value);
+      const badge = document.createElement('span');
+      badge.className = 'badge';
+      badge.dataset.state = row.id === processingOrder ? 'Processing' : row.refund_status;
+      badge.textContent = badge.dataset.state;
+      tr.insertCell().append(badge);
       return tr;
     }));
     get('status').textContent = '';
@@ -119,7 +158,6 @@ async function send(message) {
   if (busy || !message.trim()) return;
   setBusy(true, 'Checking policies and order details…');
   showQuote(null);
-  trace([]);
   get('operation').textContent = '';
   say(message, true);
   try {
@@ -130,7 +168,8 @@ async function send(message) {
       get('operation').textContent = reply.approval.scenario
         ? reply.approval.scenario + ' · Awaiting approval' : 'Awaiting approval';
     }
-    if (reply.evidence) trace(reply.evidence.map(chunk => chunk.citation + ' · ' + chunk.text));
+    addTrace(reply.trace);
+    await refresh();
   } catch {
     say('The request did not complete. Send a new message to continue.', false, 'error');
   } finally {
@@ -172,6 +211,12 @@ get('review').onclick = () => {
 async function resolveApproval(action) {
   if (busy || !pending) return;
   setBusy(true, action === 'confirm' ? 'Checking refund outcome…' : 'Cancelling quote…');
+  if (action === 'confirm') {
+    processingOrder = pending.order_id;
+    const badge = [...get('orders').rows].find(row => row.dataset.order === processingOrder)?.querySelector('.badge');
+    if (badge) badge.textContent = badge.dataset.state = 'Processing';
+    get('operation').textContent = 'Processing refund…';
+  }
   try {
     const result = await json('/api/' + action, {session, key:pending.key});
     const tone = result.status === 'success' ? 'success' : result.status === 'cancelled' ? '' : 'error';
@@ -180,11 +225,15 @@ async function resolveApproval(action) {
       success:'Refund recorded', escalated:'Human review required', invalid:'Approval unavailable',
       cancelled:'Quote cancelled'
     }[result.status];
-    trace([...result.events, 'Response: ' + result.elapsed_ms + ' ms']);
+    addTrace(result.trace);
+    processingOrder = null;
     showQuote(null);
     await refresh();
-  } catch {
-    say('The result is unavailable. Retry the same approval to check the outcome.', false, 'error');
+  } catch (error) {
+    processingOrder = null;
+    get('operation').textContent = 'Outcome unavailable';
+    say(error.message || 'Retry the same approval to check the outcome.', false, 'error');
+    await refresh();
   } finally {
     setBusy(false);
   }
