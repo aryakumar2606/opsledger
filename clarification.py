@@ -4,7 +4,7 @@ import re
 
 
 ORDER_IDS = re.compile(r"\bORD(?:ER)?[ \t-]+([0-9]{3})\b", re.IGNORECASE)
-ACTIONS = {"refund", "return", "defect", "replacement", "delivery", "missing", "cancel_order", "warranty"}
+ACTIONS = {"refund", "return", "defect", "replacement", "delivery", "order_total", "missing", "cancel_order", "warranty"}
 ISSUE_INTENTS = {"defect", "replacement"}
 
 
@@ -46,6 +46,11 @@ def classify(message: str) -> str:
         return "missing"
     if re.search(r"\b(track|tracking|delivery status|shipment status|where is (?:my|the) (?:order|package|parcel))\b", text):
         return "delivery"
+    if not re.search(r"\b(refund|reimbursement|fee|chargeback)\b", text) and (
+        re.search(r"\b(total (?:amount|price|cost)|order (?:total|amount|price|cost)|how much (?:did i pay|was (?:it|the order))|amount (?:paid|charged))\b", text)
+        or re.fullmatch(r"(?:what (?:is|was) the )?total[?.!]?", text.strip())
+    ):
+        return "order_total"
     if re.search(r"\b(refund|reimbursement|money back)\b", text):
         return "refund"
     if re.search(r"\b(return|send it back)\b", text):

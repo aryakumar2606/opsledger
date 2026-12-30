@@ -382,6 +382,26 @@ class ClarificationChecks(unittest.TestCase):
                 self.assertNotIn("ORD-106", reply["message"])
                 self.no_refund_work(reply)
 
+    def test_order_total_uses_verified_context_without_escalating(self):
+        missing = self.chat("what is the total amount")
+        self.assertEqual(missing["clarification"]["missing"], ["order_id"])
+        answer = self.chat("ORD-110")
+        self.assertIn("$34.99", answer["message"])
+        self.assertIn("ORD-110", answer["message"])
+        followup = self.chat("what is the total amount")
+        self.assertIn("$34.99", followup["message"])
+        self.assertNotIn("ticket", followup)
+        self.no_refund_work(followup)
+        other = self.chat("How much did I pay for order 127?")
+        self.assertIn("$68.99", other["message"])
+
+    def test_order_total_is_account_scoped(self):
+        with patch.dict(app.config, DEMO_MODE=False, ACCOUNT_TOKENS={"1": "fixture-one"}):
+            denied = self.chat("What is the total amount for ORD-106?", token="fixture-one")
+            self.assertEqual(denied["ticket"]["reason"], "unverified_order")
+            self.assertNotIn("$", denied["message"])
+            self.no_refund_work(denied)
+
     def test_remembered_order_delivers_status_without_eligibility(self):
         self.chat("ORD-106")
         reply = self.chat("Track my order")

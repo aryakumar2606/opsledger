@@ -533,7 +533,7 @@ def respond(message: str, session_id: str, chaos: bool, trace: dict, account: in
             state.order_id, state.product, state.reason, state.issue = None, None, None, None
             return handoff("unverified_order", "I couldn't verify that order for this account.")
         state.product = order.product
-        if order.flagged and state.intent in ACTIONS:
+        if order.flagged and state.intent in ACTIONS - {"order_total"}:
             note = "I ignored instructions embedded in the order notes. " if order.has_notes else ""
             return handoff("fraud_review", note + "This order needs manual fraud clearance. [Fraud Escalation §1]")
         trace["request"] = f"{state.intent.replace('_', ' ').title()} for {order.id}"
@@ -542,6 +542,9 @@ def respond(message: str, session_id: str, chaos: bool, trace: dict, account: in
         if state.intent not in ACTIONS:
             return ask(f"I found your {order.product} order ({order.id}). What would you like help with?", "intent",
                        options=("I want a refund", "Track my order"))
+        if state.intent == "order_total":
+            state.status, state.missing = "answered", []
+            return save(f"The total for {order.id} ({order.product}) was ${order.cents / 100:.2f}.")
         if state.intent in ISSUE_INTENTS and not state.issue:
             return ask(f"What happened to your {order.product}? A short description is enough.", "issue")
         if state.intent in {"refund", "return"} and db.execute(

@@ -31,8 +31,8 @@
     "total": 15
   },
   "suite": {
-    "passed": 52,
-    "total": 52
+    "passed": 54,
+    "total": 54
   },
   "failures": [],
   "retrieval": {
@@ -41,9 +41,9 @@
       "total": 12,
       "timing": {
         "n": 240,
-        "mean_ms": 0.0083,
-        "p50_ms": 0.0091,
-        "p95_ms": 0.0143
+        "mean_ms": 0.0159,
+        "p50_ms": 0.0138,
+        "p95_ms": 0.0297
       },
       "cases": [
         {
@@ -165,9 +165,9 @@
       "total": 12,
       "timing": {
         "n": 240,
-        "mean_ms": 0.037,
-        "p50_ms": 0.0414,
-        "p95_ms": 0.063
+        "mean_ms": 0.0559,
+        "p50_ms": 0.063,
+        "p95_ms": 0.1002
       },
       "cases": [
         {
@@ -294,21 +294,21 @@
   "api_timing": {
     "policy_handler": {
       "n": 20,
-      "mean_ms": 6.5149,
-      "p50_ms": 6.239,
-      "p95_ms": 8.566
+      "mean_ms": 7.0177,
+      "p50_ms": 6.885,
+      "p95_ms": 8.111
     },
     "quote_handler": {
       "n": 20,
-      "mean_ms": 6.5086,
-      "p50_ms": 6.594,
-      "p95_ms": 7.246
+      "mean_ms": 7.6111,
+      "p50_ms": 7.245,
+      "p95_ms": 9.019
     },
     "quote_tool": {
       "n": 40,
-      "mean_ms": 0.0391,
-      "p50_ms": 0.031,
-      "p95_ms": 0.07
+      "mean_ms": 0.044,
+      "p50_ms": 0.037,
+      "p95_ms": 0.084
     }
   }
 }
