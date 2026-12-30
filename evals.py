@@ -395,6 +395,28 @@ class ClarificationChecks(unittest.TestCase):
         other = self.chat("How much did I pay for order 127?")
         self.assertIn("$68.99", other["message"])
 
+    def test_completed_refunds_question_is_read_only(self):
+        quote = self.chat("Refund ORD-101 because I ordered by mistake")
+        reply = self.chat("for what orders refund is done")
+        self.assertIn("ORD-125", reply["message"])
+        self.assertIn("ORD-129", reply["message"])
+        self.assertNotIn("ORD-101", reply["message"])
+        self.assertEqual(reply["clarification"]["status"], "approval_pending")
+        self.no_refund_work(reply)
+        self.assertEqual(self.client.post("/api/confirm", json={
+            "session": self.session, "key": quote["approval"]["key"]
+        }).json["status"], "success")
+        self.assertIn("ORD-101", self.chat("Show refund history")["message"])
+
+    def test_refund_history_respects_account_and_order_filters(self):
+        with patch.dict(app.config, DEMO_MODE=False, ACCOUNT_TOKENS={"1": "fixture-one"}):
+            reply = self.chat("Which orders were refunded?", token="fixture-one")
+            self.assertIn("ORD-125", reply["message"])
+            self.assertNotIn("ORD-129", reply["message"])
+            self.assertIn("No refund has been completed", self.chat("Is the refund done for ORD-101?", token="fixture-one")["message"])
+            self.assertIn("couldn't verify", self.chat("Is the refund done for ORD-129?", token="fixture-one")["message"])
+            self.no_refund_work(reply)
+
     def test_order_total_is_account_scoped(self):
         with patch.dict(app.config, DEMO_MODE=False, ACCOUNT_TOKENS={"1": "fixture-one"}):
             denied = self.chat("What is the total amount for ORD-106?", token="fixture-one")

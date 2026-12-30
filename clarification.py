@@ -51,6 +51,11 @@ def classify(message: str) -> str:
         or re.fullmatch(r"(?:what (?:is|was) the )?total[?.!]?", text.strip())
     ):
         return "order_total"
+    if re.search(r"\brefund(?:s|ed)?\b", text) and (
+        re.search(r"\b(?:refund history|completed refunds|past refunds|refund status|refunded orders|orders with refunds)\b", text)
+        or re.search(r"\b(?:is|was|were|has|have)\b.*\b(?:done|completed|processed|refunded|posted)\b", text)
+    ):
+        return "refund_history"
     if re.search(r"\b(refund|reimbursement|money back)\b", text):
         return "refund"
     if re.search(r"\b(return|send it back)\b", text):

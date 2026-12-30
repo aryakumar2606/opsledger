@@ -431,6 +431,29 @@ def respond(message: str, session_id: str, chaos: bool, trace: dict, account: in
             if not ids:
                 return ask("What’s the new order ID?", "order_id")
 
+        if intent == "refund_history":
+            if account is None:
+                return save("I can't verify the account for this refund history request.")
+            if len(ids) > 1:
+                return save("Please send one order ID, or ask for the full refund history.")
+            requested_id = ids[0] if ids else None
+            if requested_id and lookup_order(db, requested_id, account) is None:
+                return save("I couldn't verify that order for this account.")
+            started = time.perf_counter()
+            rows = db.execute("""SELECT r.order_id, o.product, r.cents FROM refunds r
+                                 JOIN orders o ON o.id=r.order_id
+                                 WHERE (?=0 OR o.account_id=?) AND (? IS NULL OR o.id=?)
+                                 ORDER BY r.order_id""",
+                              (account, account, requested_id, requested_id)).fetchall()
+            trace["request"] = "View completed refunds"
+            trace["tools"].append({"tool": "list_completed_refunds", "input": {"order_id": requested_id},
+                                   "output": {"count": len(rows)}, "elapsed_ms": elapsed_ms(started)})
+            if not rows:
+                return save(f"No refund has been completed for {requested_id}." if requested_id
+                            else "There are no completed refunds in this account.")
+            refunds = "; ".join(f"{row['order_id']} ({row['product']}) – ${row['cents'] / 100:.2f}" for row in rows)
+            return save(f"Completed refunds: {refunds}.")
+
         # General questions stay read-only. Order-specific eligibility goes through verified slots.
         if intent in {"policy", "warranty"} and not ids:
             revoke()
