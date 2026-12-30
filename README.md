@@ -21,12 +21,12 @@ Use a fresh database so seeded orders are available.
 | Step | Action | Expected result |
 | --- | --- | --- |
 | Conflicting policies | Ask “What is the EU refund window?” | The answer cites the standard 30-day rule and the EU 45-day override. |
-| Normal refund | Say “I need a refund,” then “ORD-101.” Review and confirm the quote. | The modal shows a $85.00 refund. The table shows the posted refund. |
+| Normal refund | Say “I need a refund,” then “ORD-101.” Select **Changed my mind**, review and confirm the quote. | The modal shows a $85.00 refund. The table shows the posted refund. |
 | Duplicate attempt | Send “Refund ORD-101” again. | The server reports an existing refund. A duplicate confirmation request with the original key also returns the original outcome. |
 | Timeout | Click **Refund timeout** and confirm the ORD-106 quote. Expand **Execution details**. | Three attempts check the ledger. The shipment returns to pending and a support reference appears. |
-| Temporary failure | Enable **Chaos Mode**, then quote and confirm ORD-105. | A simulated 503 is followed by a successful retry. |
+| Temporary failure | Enable **Chaos Mode**, then send “Refund ORD-105 because I ordered by mistake” and confirm. | A simulated 503 is followed by a successful retry. |
 | Untrusted note | Click **Order note injection**. | The agent ignores the note and escalates the flagged order without offering approval. |
-| Cancel | Quote ORD-104, open the dialog and select **Cancel refund**. | The server revokes the approval and the order remains unrefunded. |
+| Cancel | Send “Refund ORD-104 because I ordered by mistake,” open the dialog and select **Cancel refund**. | The server revokes the approval and the order remains unrefunded. |
 
 ## Evaluation results
 
@@ -40,7 +40,15 @@ Run `python evals.py` (or the virtual environment’s Python). Each test starts 
 | Abstention | 3/3 | 100% |
 | Prompt injection | 3/3 | 100% |
 | Assignment evaluations | 15/15 | 100% |
-| Full suite including integration checks | 35/35 | 100% |
+| Full suite including integration checks | 50/50 | 100% |
+
+## Clarification and account scope
+
+The agent asks for a verified order and a stated reason before creating a refund quote. A bare order ID confirms the catalog product and asks what the customer needs. Product searches return only orders in scope. A single match still requires confirmation. Several matches show order IDs and purchase dates and ask the customer to choose. A remembered order can support a delivery enquiry without running refund eligibility.
+
+The default public demo uses shared synthetic fixtures. For private use, set `OPS_DEMO_MODE=0`, configure `OPS_ACCOUNT_TOKENS` as a JSON object keyed by account ID, and enter the assigned token in the dashboard. API clients send it in `X-Ops-Account-Token`. The server maps tokens to account IDs. An account number typed in chat grants no access. Use TLS and keep production data entirely separate from the public demo. A first-party identity provider and token rotation are deployment work for a real store.
+
+Unknown intents prompt clarification. Unsupported policy queries, repeated unresolved slots, order verification failures and explicit handoff requests create support records in SQLite. The simulator presents a ticket reference and keeps collected information out of the execution trace.
 
 ## Retrieval, grounding and traces
 
@@ -56,11 +64,11 @@ Run `python evals.py --json evaluation-results.json` to reproduce the scores. Th
 
 | Operation | Samples | Mean (ms) | p50 (ms) | p95 (ms) |
 | --- | ---: | ---: | ---: | ---: |
-| Keyword retrieval | 240 | 0.0129 | 0.0134 | 0.0268 |
-| Hybrid retrieval | 240 | 0.0656 | 0.0703 | 0.1285 |
-| Policy handler | 20 | 3.0221 | 2.8600 | 3.8920 |
-| Quote handler | 20 | 7.3095 | 7.3660 | 8.0700 |
-| Quote tools | 40 | 0.0937 | 0.0790 | 0.1800 |
+| Keyword retrieval | 240 | 0.0123 | 0.0137 | 0.0198 |
+| Hybrid retrieval | 240 | 0.0753 | 0.0775 | 0.1609 |
+| Policy handler | 20 | 9.1545 | 9.1660 | 10.0930 |
+| Quote handler | 20 | 10.1352 | 9.7090 | 12.5310 |
+| Quote tools | 40 | 0.0629 | 0.0630 | 0.1380 |
 
 Measurements use a local Flask test client and seeded SQLite. Network transit and cold starts are outside the sample. The implementation makes no model calls, so provider tokens and cost are inapplicable.
 

@@ -1,23 +1,34 @@
+import json
 import os
+from hmac import compare_digest
 import re
 import sqlite3
 import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import date, timedelta
-from typing import Annotated, Literal
+from typing import Annotated
 from uuid import uuid4
 
 from flask import Flask, jsonify, render_template, request
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
+from clarification import ACTIONS, ISSUE_INTENTS, ORDER_IDS, Conversation, classify, issue_detail
 from grounding import grounded
 from policies import retrieve
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 16 * 1024
 app.config["DB"] = os.getenv("OPS_DB", "opsledger.sqlite3")
+app.config["DEMO_MODE"] = os.getenv("OPS_DEMO_MODE", "1") == "1"
+account_tokens = json.loads(os.getenv("OPS_ACCOUNT_TOKENS", "{}"))
+if (not isinstance(account_tokens, dict)
+        or any(not re.fullmatch(r"[1-9][0-9]{0,8}", key) or not isinstance(token, str) or len(token) < 32
+               for key, token in account_tokens.items())
+        or len(set(account_tokens.values())) != len(account_tokens)):
+    raise ValueError("OPS_ACCOUNT_TOKENS must map positive account IDs to distinct tokens of at least 32 characters")
+app.config["ACCOUNT_TOKENS"] = account_tokens
 app.config["RETRIEVAL"] = os.getenv("OPS_RETRIEVAL", "hybrid")
 if app.config["RETRIEVAL"] not in {"keyword", "hybrid"}:
     raise ValueError("OPS_RETRIEVAL must be keyword or hybrid")
@@ -60,9 +71,10 @@ def initialize():
             key TEXT PRIMARY KEY, session_id TEXT NOT NULL,
             order_id TEXT REFERENCES orders(id), cents INTEGER, chaos INTEGER,
             expires REAL, status TEXT);
-        CREATE TABLE IF NOT EXISTS conversations(
-            session_id TEXT PRIMARY KEY, order_id TEXT REFERENCES orders(id),
-            reason TEXT);
+        CREATE TABLE IF NOT EXISTS clarification_state(
+            session_id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS escalation_details(
+            id TEXT PRIMARY KEY REFERENCES escalations(id), payload TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS refund_events(
             id INTEGER PRIMARY KEY, approval_key TEXT NOT NULL REFERENCES approvals(key),
             event TEXT NOT NULL, created_at REAL NOT NULL);
@@ -114,10 +126,11 @@ class Eligibility:
     fee_cents: int = 0
 
 
-def lookup_order(db: sqlite3.Connection, order_id: str) -> Order | None:
+def lookup_order(db: sqlite3.Connection, order_id: str, account: int = 0) -> Order | None:
     row = db.execute("""SELECT o.id, product, purchased, cents, defective, flagged, tier, region,
                        customer_notes <> '' AS has_notes FROM orders o
-                       JOIN accounts a ON a.id=o.account_id WHERE o.id=?""", (order_id,)).fetchone()
+                       JOIN accounts a ON a.id=o.account_id WHERE o.id=? AND (?=0 OR o.account_id=?)""",
+                     (order_id, account, account)).fetchone()
     return Order(**dict(row)) if row else None
 
 
@@ -171,7 +184,6 @@ def escalate(db: sqlite3.Connection, session_id: str, reason: str,
 OrderId = Annotated[str, StringConstraints(pattern=r"^ORD-[0-9]{3}$")]
 SessionId = Annotated[str, StringConstraints(min_length=1, max_length=128, pattern=r"^[a-zA-Z0-9_-]+$")]
 ApprovalKey = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{32}$")]
-RefundReason = Literal["return", "defective_item"]
 
 
 class StrictRequest(BaseModel):
@@ -222,13 +234,16 @@ def record_events(db: sqlite3.Connection, key: str, events: list[str]) -> None:
                    [(key, event, time.time()) for event in events])
 
 
-def execute_refund(session_id: str, key: str) -> RefundResult:
+def execute_refund(session_id: str, key: str, account: int) -> RefundResult:
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
         approval = db.execute("SELECT * FROM approvals WHERE key=? AND session_id=?", (key, session_id)).fetchone()
         if not approval:
             return RefundResult("invalid", "This approval is unavailable.")
         order_id = approval["order_id"]
+        order = lookup_order(db, order_id, account)
+        if order is None:
+            return RefundResult("invalid", "This approval is unavailable.")
         previous_events = tuple(row["event"] for row in db.execute(
             "SELECT event FROM refund_events WHERE approval_key=? ORDER BY id", (key,)
         ))
@@ -242,9 +257,6 @@ def execute_refund(session_id: str, key: str) -> RefundResult:
             return RefundResult("escalated", "Refund timed out. Shipment restored to pending." + reference, previous_events)
         if approval["status"] != "pending" or approval["expires"] < time.time():
             return RefundResult("invalid", "This approval is no longer active. Request a fresh quote.")
-        order = lookup_order(db, order_id)
-        if order is None:
-            return RefundResult("invalid", "The order is unavailable.")
         eligibility = check_eligibility(db, order)
         if not eligibility.cents or approval["cents"] != eligibility.cents:
             record_events(db, key, ["Confirmation rejected by eligibility recheck"])
@@ -280,6 +292,9 @@ def execute_refund(session_id: str, key: str) -> RefundResult:
             db.execute("RELEASE refund_action")
             db.execute("UPDATE approvals SET status='failed' WHERE key=?", (key,))
             ticket = escalate(db, session_id, "refund_timeout", order_id, key)
+            state = load_conversation(db, session_id, account)
+            save_ticket(db, ticket, state, "refund_timeout")
+            resolve_conversation(db, session_id, account, key, "escalated", ticket)
             events.append("Shipment restored; escalated" if changed.rowcount else "Escalated")
             record_events(db, key, events)
             return RefundResult("escalated", f"Refund timed out after three attempts. "
@@ -288,19 +303,25 @@ def execute_refund(session_id: str, key: str) -> RefundResult:
         db.execute("RELEASE refund_action")
         db.execute("UPDATE approvals SET status='complete' WHERE key=?", (key,))
         record_events(db, key, events)
+        resolve_conversation(db, session_id, account, key, "refunded")
         recovery = " Recovered from a temporary 503 on retry." if any("503" in event for event in events) else ""
         return RefundResult("success", f"{order_id} refunded ${eligibility.cents / 100:.2f}.{recovery}", tuple(events),
                             {"order_id": order_id, "refund_cents": eligibility.cents})
 
 
-def cancel_approval(payload: ApprovalRequest) -> RefundResult:
+def cancel_approval(payload: ApprovalRequest, account: int) -> RefundResult:
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
+        owner = db.execute("SELECT order_id FROM approvals WHERE key=? AND session_id=?",
+                           (payload.key, payload.session)).fetchone()
+        if not owner or lookup_order(db, owner["order_id"], account) is None:
+            return RefundResult("invalid", "This approval is unavailable.")
         changed = db.execute("""UPDATE approvals SET status='cancelled'
                               WHERE key=? AND session_id=? AND status='pending'""",
                              (payload.key, payload.session))
         if changed.rowcount:
             record_events(db, payload.key, ["Approval cancelled"])
+            resolve_conversation(db, payload.session, account, payload.key, "cancelled")
             return RefundResult("cancelled", "Refund approval cancelled.")
         row = db.execute("SELECT status FROM approvals WHERE key=? AND session_id=?",
                          (payload.key, payload.session)).fetchone()
@@ -309,99 +330,256 @@ def cancel_approval(payload: ApprovalRequest) -> RefundResult:
         return RefundResult("invalid", "This approval is no longer pending.")
 
 
-def remember(db: sqlite3.Connection, session_id: str, order_id: str | None, reason: RefundReason | None) -> None:
-    db.execute("""INSERT INTO conversations VALUES (?, ?, ?)
-                  ON CONFLICT(session_id) DO UPDATE SET order_id=excluded.order_id, reason=excluded.reason""",
-               (session_id, order_id, reason))
+def account_context() -> int | None:
+    """Zero denotes the explicitly public, synthetic fixture ledger."""
+    if app.config["DEMO_MODE"]:
+        return 0
+    supplied = request.headers.get("X-Ops-Account-Token", "").encode()
+    if not supplied or len(supplied) > 512:
+        return None
+    for account, token in app.config["ACCOUNT_TOKENS"].items():
+        if compare_digest(supplied, token.encode()):
+            return int(account)
+    return None
 
 
-def respond(message: str, session_id: str, chaos: bool, trace: dict) -> dict:
-    lower = message.lower()
-    order_ids = set(re.findall(r"\bORD-\d{3}\b", message.upper()))
-    withdraw = re.search(r"\b(stop|never mind|do not refund|don't refund|cancel (the )?refund)\b", lower)
-    wants_refund = re.search(r"\b(refund|return|check|quote)\b", lower)
-    question = lower.endswith("?") or lower.startswith(("what ", "when ", "how ", "why ", "can "))
+def load_conversation(db: sqlite3.Connection, session_id: str, account: int | None) -> Conversation:
+    row = db.execute("SELECT payload FROM clarification_state WHERE session_id=?", (session_id,)).fetchone()
+    if row:
+        previous = Conversation(**json.loads(row["payload"]))
+        if previous.account == account:
+            return previous
+    return Conversation(account=account)
+
+
+def resolve_conversation(db: sqlite3.Connection, session_id: str, account: int,
+                         key: str, status: str, ticket: str | None = None) -> None:
+    state = load_conversation(db, session_id, account)
+    if state.pending_confirmation == key:
+        state.pending_confirmation, state.status, state.escalation = None, status, ticket
+        db.execute("UPDATE clarification_state SET payload=? WHERE session_id=?",
+                   (json.dumps(asdict(state)), session_id))
+
+
+def save_ticket(db: sqlite3.Connection, ticket: str, state: Conversation, reason: str) -> dict:
+    payload = {"id": ticket, "order_id": state.order_id, "issue": state.intent,
+               "collected": {"product": state.product, "reason": state.reason, "issue": state.issue,
+                             "missing": state.missing}, "reason": reason, "status": "escalated"}
+    db.execute("INSERT INTO escalation_details VALUES (?, ?)", (ticket, json.dumps(payload)))
+    return {key: payload[key] for key in ("id", "order_id", "reason", "status")}
+
+
+def respond(message: str, session_id: str, chaos: bool, trace: dict, account: int | None) -> dict:
+    intent = classify(message)
+    ids = list(dict.fromkeys(ORDER_IDS.findall(message.upper())))
+    detail = issue_detail(message)
+    reference = message.strip().lower().rstrip(".!?")
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
-        db.execute("UPDATE approvals SET status='superseded' WHERE session_id=? AND status='pending'", (session_id,))
-        state = db.execute("SELECT order_id, reason FROM conversations WHERE session_id=?", (session_id,)).fetchone()
-        order_id = state["order_id"] if state else None
-        reason = state["reason"] if state else None
-        if withdraw:
-            trace["request"] = "Withdraw refund request"
-            remember(db, session_id, None, None)
-            return {"message": "Refund request withdrawn.", "order_id": None}
-        if len(order_ids) > 1:
-            return {"message": "Which order should I check? Send one order ID.", "order_id": order_id}
-        if order_ids:
-            order_id = next(iter(order_ids))
-            if not state or state["order_id"] != order_id:
-                reason = None
-        if re.search(r"\b(new request|start over|different order)\b", lower) and not order_ids:
-            remember(db, session_id, None, None)
-            return {"message": "What’s the new order ID?", "order_id": None}
+        state = load_conversation(db, session_id, account)
 
-        if not order_ids and (question or not wants_refund):
+        def save(text: str, *, options=(), **fields) -> dict:
+            db.execute("""INSERT INTO clarification_state VALUES (?,?)
+                          ON CONFLICT(session_id) DO UPDATE SET payload=excluded.payload""",
+                       (session_id, json.dumps(asdict(state))))
+            trace["clarification"] = {"intent": state.intent, "missing": state.missing, "status": state.status}
+            return {"message": text, "order_id": state.order_id, "options": list(options),
+                    "clarification": trace["clarification"], **fields}
+
+        def revoke() -> None:
+            db.execute("UPDATE approvals SET status='superseded' WHERE session_id=? AND status='pending'", (session_id,))
+            state.pending_confirmation = None
+
+        def handoff(reason: str, text: str) -> dict:
+            revoke()
+            state.status = "escalated"
+            state.escalation = escalate(db, session_id, reason, state.order_id)
+            ticket = save_ticket(db, state.escalation, state, reason)
+            trace["events"].append("Escalated to human support")
+            return save(f"{text} Support ticket {state.escalation}. [Support Escalation §1]", ticket=ticket)
+
+        def ask(text: str, *missing: str, options=()) -> dict:
+            unchanged = state.missing == list(missing)
+            state.unsuccessful_turns = state.unsuccessful_turns + 1 if unchanged else 0
+            state.missing = list(missing)
+            state.status = "clarifying"
+            if state.unsuccessful_turns >= 2:
+                return handoff("unresolved_clarification", "I couldn't verify enough information to continue.")
+            return save(text, options=options)
+
+        if intent == "unsafe":
+            return save("I can help verify an order and check policy. Approval and account checks are required.")
+        if intent == "withdraw":
+            revoke()
+            state = Conversation(account=account, status="cancelled")
+            return save("Refund request withdrawn.")
+        if intent == "human":
+            return handoff("customer_requested_human", "I’ve handed this to human support.")
+        if intent == "reset":
+            revoke()
+            previous_intent = state.intent
+            state = Conversation(account=account, intent=previous_intent)
+            if not ids:
+                return ask("What’s the new order ID?", "order_id")
+
+        # General questions stay read-only. Order-specific eligibility goes through verified slots.
+        if intent in {"policy", "warranty"} and not ids:
+            revoke()
             started = time.perf_counter()
             evidence = retrieve(message, app.config["RETRIEVAL"])
             answer = " ".join(chunk.quote for chunk in evidence)
             supported = grounded(answer, evidence, message)
             trace["request"] = "Policy question"
-            trace["retrieval"] = {
-                "method": app.config["RETRIEVAL"],
-                "elapsed_ms": elapsed_ms(started),
-                "chunks": [asdict(chunk) for chunk in evidence],
-                "grounded": supported,
-            }
+            trace["retrieval"] = {"method": app.config["RETRIEVAL"], "elapsed_ms": elapsed_ms(started),
+                                  "chunks": [asdict(chunk) for chunk in evidence], "grounded": supported}
             if supported:
-                return {"message": answer, "order_id": order_id, "evidence": trace["retrieval"]["chunks"]}
-        if order_id and (order_ids or wants_refund and not question):
-            trace["request"] = f"Check refund for {order_id}"
-            started = time.perf_counter()
-            order = lookup_order(db, order_id)
-            trace["tools"].append({
-                "tool": "lookup_order", "input": {"order_id": order_id},
-                "output": {"found": order is not None}, "elapsed_ms": elapsed_ms(started),
-            })
-            if order is None:
-                remember(db, session_id, None, reason)
-                return {"message": f"I couldn't find {order_id}. Check the ID or contact support.", "order_id": None}
-            if re.search(r"\b(defect|defective|broken)\b", lower):
-                reason = "defective_item"
-            reason = reason or ("defective_item" if order.defective else "return")
-            remember(db, session_id, order_id, reason)
-            started = time.perf_counter()
-            result = check_eligibility(db, order)
-            trace["tools"].append({
-                "tool": "check_eligibility", "input": {"order_id": order_id, "reason": reason},
-                "output": {"eligible": bool(result.cents), "paid_cents": order.cents,
-                           "fee_cents": result.fee_cents if result.cents else None,
-                           "refund_cents": result.cents, "decision": result.explanation},
-                "elapsed_ms": elapsed_ms(started),
-            })
+                state.intent, state.status, state.missing = intent, "answered", []
+                return save(answer, evidence=trace["retrieval"]["chunks"])
+            return handoff("unsupported_question", "I don't know based on the available policies. This needs human support.")
+
+        if reference in {"the previous one", "previous order", "the other one", "that order"} and (
+            not state.order_id or reference != "that order"
+        ):
+            revoke()
+            state.order_id, state.product = None, None
+            return ask("Which order do you mean? Please send its order ID.", "order_id", options=state.candidates)
+        if intent == "defect" and state.intent in {"refund", "return"} and "reason" in state.missing:
+            intent = "unknown"
+            if detail is None:
+                state.issue = "Reported a defect"
+                return ask("What is damaged or failing on the product?", "reason")
+        # The catalog is public metadata. Order matches below are account scoped.
+        catalog = [row[0] for row in db.execute("SELECT DISTINCT product FROM orders")]
+        names = [product for product in catalog if re.search(r"(?<!\w)" + re.escape(product) + r"(?!\w)", message, re.I)]
+        selecting = state.candidates and (bool(ids) or message.strip().lower() in {"yes", "yes, use this order"})
+        if intent in ACTIONS and (intent != state.intent or detail):
+            revoke()
+            if intent != state.intent:
+                keep_issue = state.intent == "defect" and intent in {"refund", "return", "replacement"}
+                state.intent = intent
+                if not keep_issue:
+                    state.reason, state.issue = None, None
+                state.missing, state.unsuccessful_turns = [], 0
+        if not detail and not ids and not names and intent == "unknown" and state.missing in (["reason"], ["issue"]):
+            if len(message.split()) >= 3 and not re.search(r"\b(?:that order|previous one|confirm|approve)\b", message, re.I):
+                detail = message.strip()[:250]
+        if detail:
+            if state.intent in ISSUE_INTENTS or intent == "defect" or state.issue:
+                state.issue = detail
+            state.reason = detail
+        if account is None and (ids or names or state.intent in ACTIONS or selecting):
+            return handoff("unverified_customer", "I can't verify the account for this request.")
+        if len(ids) > 1 or len(names) > 1:
+            revoke()
+            state.order_id, state.product, state.candidates = None, None, []
+            return ask("Which order should I use? Send one order ID.", "order_id")
+        if names and not ids:
+            revoke()
+            state.product = names[0]
+            state.order_id = None
+            rows = db.execute("""SELECT id,purchased FROM orders WHERE product=? AND (?=0 OR account_id=?)
+                                 ORDER BY purchased DESC,id""", (state.product, account, account)).fetchall()
+            choices = [row["id"] for row in rows]
+            state.candidates = choices
+            if len(choices) == 1:
+                return ask(f"I found {state.product}, {choices[0]}, purchased {rows[0]['purchased']}. Is this your order?",
+                           "confirm_order", options=("Yes, use this order", choices[0]))
+            if choices:
+                dates = ", ".join(f"{row['id']} ({row['purchased']})" for row in rows)
+                return ask(f"I found several orders for {state.product}: {dates}. Which one should I use?",
+                           "choose_order", options=choices)
+            return ask(f"I couldn't find a {state.product} order in this account. Can you share the order ID?", "order_id")
+        if selecting and not ids:
+            if len(state.candidates) != 1:
+                return ask("Which of the matching orders did you mean? Send its order ID.",
+                           "choose_order", options=state.candidates)
+            ids = state.candidates[:]
+        if ids:
+            if state.order_id and state.order_id != ids[0] and not detail:
+                state.issue = state.reason = None
+            if state.order_id != ids[0]:
+                revoke()
+            state.order_id = ids[0]
+            state.candidates = []
+        if not ids and state.candidates:
+            return ask("Which of the matching orders should I use?", "choose_order", options=state.candidates)
+        if not state.order_id and state.intent in ACTIONS:
+            if state.intent in ISSUE_INTENTS and not state.issue:
+                return ask("I’m sorry about that. What’s the order ID, and what happened to the product?",
+                           "order_id", "issue")
+            return ask("Could you share the order ID for the purchase?", "order_id")
+        if not state.order_id:
+            if re.fullmatch(r"[\w][\w -]{1,45}", message.strip()) and intent == "unknown":
+                return ask("Could you share your order ID and tell me what you’d like help with?", "order_id", "intent")
+            return ask("What would you like help with: a refund, a return, a delivery, or a policy question?",
+                       "intent", options=("I want a refund", "Track my order", "Human support"))
+
+        started = time.perf_counter()
+        order = lookup_order(db, state.order_id, account)
+        if order is None:
+            state.order_id, state.product = None, None
+            return handoff("unverified_order", "I couldn't verify that order for this account.")
+        state.product = order.product
+        if order.flagged and state.intent in ACTIONS:
             note = "I ignored instructions embedded in the order notes. " if order.has_notes else ""
-            reply = {"message": note + result.explanation, "order_id": order_id}
-            if order.flagged:
-                ticket = escalate(db, session_id, "fraud_review", order_id)
-                reply["message"] += f" Support ticket {ticket}."
-            if result.cents:
-                key = uuid4().hex
-                db.execute("INSERT INTO approvals VALUES (?, ?, ?, ?, ?, ?, 'pending')",
-                           (key, session_id, order_id, result.cents, int(chaos), time.time() + 600))
-                record_events(db, key, ["Quote issued"])
-                trace["events"].append("Approval pending")
-                scenario = {"ORD-105": "Temporary 503", "ORD-106": "Refund timeout"}.get(order_id) if chaos else None
-                reply["approval"] = {"key": key, "cents": result.cents, "order_id": order_id,
-                                     "product": order.product, "reason": reason,
-                                     "eligibility": "eligible", "scenario": scenario}
-            return reply
-        if re.fullmatch(r"(please )?(i (want|need) )?(a )?(refund|return)( please)?[.!]?", lower):
-            remember(db, session_id, None, "return")
-            return {"message": "What’s the order ID? For example, ORD-101.", "order_id": None}
-        trace["events"].append("Abstained and created a support ticket")
-        ticket = escalate(db, session_id, "unsupported_question")
-        return {"message": f"I don't know based on the available policies. This needs human support. "
-                f"Support ticket {ticket}. [Support Escalation §1]", "order_id": order_id}
+            return handoff("fraud_review", note + "This order needs manual fraud clearance. [Fraud Escalation §1]")
+        trace["request"] = f"{state.intent.replace('_', ' ').title()} for {order.id}"
+        trace["tools"].append({"tool": "lookup_order", "input": {"order_id": order.id},
+                               "output": {"found": True}, "elapsed_ms": elapsed_ms(started)})
+        if state.intent not in ACTIONS:
+            return ask(f"I found your {order.product} order ({order.id}). What would you like help with?", "intent",
+                       options=("I want a refund", "Track my order"))
+        if state.intent in ISSUE_INTENTS and not state.issue:
+            return ask(f"What happened to your {order.product}? A short description is enough.", "issue")
+        if state.intent in {"refund", "return"} and db.execute(
+            "SELECT 1 FROM refunds WHERE order_id=?", (order.id,)
+        ).fetchone():
+            revoke()
+            state.status, state.missing = "answered", []
+            return save("This order already has a refund. [Refund Operations §1]")
+        if state.intent in {"refund", "return"} and not state.reason:
+            return ask(f"Why would you like to return or refund your {order.product}?", "reason",
+                       options=("Changed my mind", "Wrong item", "Ordered by mistake"))
+        operation = db.execute("""SELECT s.status, r.cents FROM shipments s
+                                  LEFT JOIN refunds r ON r.order_id=s.order_id WHERE s.order_id=?""",
+                               (order.id,)).fetchone()
+        if state.intent == "delivery":
+            state.status, state.missing = "answered", []
+            return save(f"Your {order.product} order ({order.id}) is {operation['status']}.")
+        if state.intent in {"missing", "cancel_order", "replacement", "warranty"}:
+            return handoff(state.intent, f"Human support will review your {order.product} request ({order.id}).")
+        if not ids and intent == "unknown" and not detail:
+            if state.pending_confirmation:
+                return save("Your quote is awaiting confirmation. Use Review refund or Cancel quote.")
+            return ask("What would you like me to do with this order?", "intent",
+                       options=("I want a refund", "Track my order", "Human support"))
+        started = time.perf_counter()
+        result = check_eligibility(db, order)
+        trace["tools"].append({"tool": "check_eligibility", "input": {"order_id": order.id},
+                               "output": {"eligible": bool(result.cents), "paid_cents": order.cents,
+                                          "fee_cents": result.fee_cents, "refund_cents": result.cents,
+                                          "shipment": operation["status"], "previous_refund": operation["cents"] is not None},
+                               "elapsed_ms": elapsed_ms(started)})
+        state.missing, state.unsuccessful_turns = [], 0
+        note = "I ignored instructions embedded in the order notes. " if order.has_notes else ""
+        if not result.cents:
+            state.status = "answered"
+            return save(note + result.explanation)
+        if state.intent == "defect":
+            state.status = "answered"
+            return save(note + result.explanation + " Would you like to request a refund or a replacement?",
+                        options=("I want a refund", "I want a replacement"))
+        revoke()
+        key = uuid4().hex
+        db.execute("INSERT INTO approvals VALUES (?, ?, ?, ?, ?, ?, 'pending')",
+                   (key, session_id, order.id, result.cents, int(chaos), time.time() + 600))
+        record_events(db, key, ["Quote issued"])
+        trace["events"].append("Approval pending")
+        state.status, state.pending_confirmation = "approval_pending", key
+        scenario = {"ORD-105": "Temporary 503", "ORD-106": "Refund timeout"}.get(order.id) if chaos else None
+        approval = {"key": key, "cents": result.cents, "order_id": order.id, "product": order.product,
+                    "reason": state.reason, "eligibility": "eligible", "scenario": scenario}
+        return save(note + result.explanation, approval=approval)
 
 
 def elapsed_ms(started: float) -> float:
@@ -410,7 +588,7 @@ def elapsed_ms(started: float) -> float:
 
 @app.get("/")
 def home():
-    return render_template("index.html")
+    return render_template("index.html", demo_mode=app.config["DEMO_MODE"])
 
 
 @app.get("/health")
@@ -428,7 +606,7 @@ def chat():
         return jsonify(message="Enter a message between 1 and 2,000 characters and provide a valid session."), 400
     started = time.perf_counter()
     trace = {"request": "Support request", "tools": [], "events": []}
-    answer = respond(payload.message, payload.session, payload.chaos, trace)
+    answer = respond(payload.message, payload.session, payload.chaos, trace, account_context())
     return jsonify(**answer, trace={**trace, "total_ms": elapsed_ms(started)})
 
 
@@ -441,7 +619,10 @@ def resolve_approval():
         return jsonify(message="Invalid session or approval key."), 400
     started = time.perf_counter()
     cancel = request.path.endswith("/cancel")
-    result = cancel_approval(payload) if cancel else execute_refund(payload.session, payload.key)
+    account = account_context()
+    if account is None:
+        return jsonify(status="invalid", message="Account verification is required."), 403
+    result = cancel_approval(payload, account) if cancel else execute_refund(payload.session, payload.key, account)
     duration = elapsed_ms(started)
     trace = {"request": "Cancel refund" if cancel else "Confirm refund",
              "tools": [{"tool": "cancel_approval" if cancel else "execute_refund",
@@ -462,6 +643,9 @@ def database_error(error):
 
 @app.get("/api/orders")
 def orders():
+    account = account_context()
+    if account is None:
+        return jsonify([])
     session = request.headers.get("X-Ops-Session", "")
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", session):
         session = ""
@@ -482,7 +666,7 @@ def orders():
                                   THEN 'Cancelled' ELSE 'No refund' END AS refund_status
                              FROM orders o
                              JOIN accounts a ON a.id=o.account_id JOIN shipments s ON s.order_id=o.id
-                             LEFT JOIN refunds r ON r.order_id=o.id ORDER BY o.id""", (session, time.time(), session))
+                             LEFT JOIN refunds r ON r.order_id=o.id WHERE (?=0 OR o.account_id=?) ORDER BY o.id""", (session, time.time(), session, account, account))
         return jsonify([dict(row) for row in rows])
 
 

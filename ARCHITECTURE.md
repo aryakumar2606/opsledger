@@ -21,7 +21,8 @@ SQLite commits the refund and shipment state together. The external-payment vers
 | `orders` | Account foreign key, product, purchase date, paid cents, verified defect, fraud flag and untrusted notes |
 | `shipments` | One shipment per order |
 | `refunds` | Order ID primary key and unique idempotency key |
-| `conversations` | Current verified order and recorded reason per browser session |
+| `clarification_state` | Intent, verified order, account scope, product, issue, reason, missing slots, candidate IDs, pending approval and escalation per session |
+| `escalation_details` | Structured issue, collected slots, reason and workflow status keyed by support ticket |
 | `approvals` | Quote key, session, order, amount, chaos setting, expiry and lifecycle status |
 | `refund_events` | Timeline keyed by approval, indexed for replay |
 | `escalations` | Support references for unresolved cases with at most one timeout escalation per approval |
@@ -53,3 +54,10 @@ The demo uses conditional keywords, sparse concept vectors, exact source excerpt
 `policies.py` ranks sections with BM25 and cosine over sparse concept vectors. RRF merges rankings. Explicit precedence supplies the ordered base and override bundle. `grounding.py` validates canonical chunk IDs and text, conflict coverage and the exact output string. The deterministic transaction path uses verified facts separately.
 
 Chat and confirmation responses include structured trace records with a request summary, source chunks, retrieval scores, selected tool inputs and outputs, events and elapsed milliseconds as applicable. The browser retains recent results in its current page. The database stores refund operation events and support records. The table exposes pending and cancelled state for the requesting session through the `X-Ops-Session` header. Processing is a browser state while the transaction is in flight. A storage error rolls back and returns a retryable 503. The shared table displays escalated outcomes after commit.
+
+
+## Clarification workflow
+
+`clarification.py` classifies intents and extracts explicit issue details. The application matches catalog terms, verifies account scope, and persists a `Conversation` record. A product match is a candidate until the user confirms it. Approval creation runs only after intent, order and reason are available. Intent changes supersede pending quotes. Confirmation and cancellation independently recheck order access. A policy-only turn uses the grounding path. Shipping status is read-only, and replacement, missing-shipment, order cancellation and order-specific warranty requests create support tickets.
+
+Private mode maps a bearer credential from server configuration to a specific account. Product search, order lookup, the table and approval routes all enforce the account filter. The public demo mode is reserved for the seeded shared fixture catalog. Existing databases add clarification and ticket-detail tables during initialization, with previous chat context left unused.
