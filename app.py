@@ -257,6 +257,10 @@ def execute_refund(session_id: str, key: str, account: int) -> RefundResult:
             return RefundResult("escalated", "Refund timed out. Shipment restored to pending." + reference, previous_events)
         if approval["status"] != "pending" or approval["expires"] < time.time():
             return RefundResult("invalid", "This approval is no longer active. Request a fresh quote.")
+        state = load_conversation(db, session_id, account)
+        if (state.pending_confirmation != key or state.order_id != order_id or not state.reason
+                or state.intent not in {"refund", "return"}):
+            return RefundResult("invalid", "The refund details changed. Request a fresh quote.")
         eligibility = check_eligibility(db, order)
         if not eligibility.cents or approval["cents"] != eligibility.cents:
             record_events(db, key, ["Confirmation rejected by eligibility recheck"])
@@ -357,6 +361,8 @@ def resolve_conversation(db: sqlite3.Connection, session_id: str, account: int,
     state = load_conversation(db, session_id, account)
     if state.pending_confirmation == key:
         state.pending_confirmation, state.status, state.escalation = None, status, ticket
+        if status == "cancelled":
+            state.intent, state.reason, state.issue, state.missing = "unknown", None, None, []
         db.execute("UPDATE clarification_state SET payload=? WHERE session_id=?",
                    (json.dumps(asdict(state)), session_id))
 
@@ -441,7 +447,7 @@ def respond(message: str, session_id: str, chaos: bool, trace: dict, account: in
             not state.order_id or reference != "that order"
         ):
             revoke()
-            state.order_id, state.product = None, None
+            state.order_id, state.product, state.reason, state.issue = None, None, None, None
             return ask("Which order do you mean? Please send its order ID.", "order_id", options=state.candidates)
         if intent == "defect" and state.intent in {"refund", "return"} and "reason" in state.missing:
             intent = "unknown"
@@ -472,9 +478,12 @@ def respond(message: str, session_id: str, chaos: bool, trace: dict, account: in
         if len(ids) > 1 or len(names) > 1:
             revoke()
             state.order_id, state.product, state.candidates = None, None, []
+            state.reason, state.issue = None, None
             return ask("Which order should I use? Send one order ID.", "order_id")
         if names and not ids:
             revoke()
+            if not detail and (state.order_id or state.product and state.product != names[0]):
+                state.reason, state.issue = None, None
             state.product = names[0]
             state.order_id = None
             rows = db.execute("""SELECT id,purchased FROM orders WHERE product=? AND (?=0 OR account_id=?)
@@ -517,7 +526,7 @@ def respond(message: str, session_id: str, chaos: bool, trace: dict, account: in
         started = time.perf_counter()
         order = lookup_order(db, state.order_id, account)
         if order is None:
-            state.order_id, state.product = None, None
+            state.order_id, state.product, state.reason, state.issue = None, None, None, None
             return handoff("unverified_order", "I couldn't verify that order for this account.")
         state.product = order.product
         if order.flagged and state.intent in ACTIONS:

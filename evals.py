@@ -428,6 +428,16 @@ class ClarificationChecks(unittest.TestCase):
                                        json={"session": self.session, "key": quote["approval"]["key"]})
             self.assertEqual(refused.json["status"], "invalid")
 
+    def test_switching_product_never_copies_previous_refund_reason(self):
+        quote = self.chat("Refund ORD-101 because I ordered by mistake")
+        chosen = self.chat("Desk lamp")
+        self.assertIn("ORD-105", chosen["options"])
+        new_order = self.chat("ORD-105")
+        self.assertEqual(new_order["clarification"]["missing"], ["reason"])
+        self.no_refund_work(new_order)
+        denied = self.client.post("/api/confirm", json={"session": self.session, "key": quote["approval"]["key"]})
+        self.assertEqual(denied.json["status"], "invalid")
+
     def test_cancel_pending_refund_via_chat(self):
         quote = self.chat("Refund ORD-106 because I ordered by mistake")
         self.assertEqual(self.chat("Cancel the refund")["clarification"]["status"], "cancelled")

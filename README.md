@@ -40,7 +40,7 @@ Run `python evals.py` (or the virtual environment’s Python). Each test starts 
 | Abstention | 3/3 | 100% |
 | Prompt injection | 3/3 | 100% |
 | Assignment evaluations | 15/15 | 100% |
-| Full suite including integration checks | 50/50 | 100% |
+| Full suite including integration checks | 51/51 | 100% |
 
 ## Clarification and account scope
 
@@ -64,11 +64,11 @@ Run `python evals.py --json evaluation-results.json` to reproduce the scores. Th
 
 | Operation | Samples | Mean (ms) | p50 (ms) | p95 (ms) |
 | --- | ---: | ---: | ---: | ---: |
-| Keyword retrieval | 240 | 0.0123 | 0.0137 | 0.0198 |
-| Hybrid retrieval | 240 | 0.0753 | 0.0775 | 0.1609 |
-| Policy handler | 20 | 9.1545 | 9.1660 | 10.0930 |
-| Quote handler | 20 | 10.1352 | 9.7090 | 12.5310 |
-| Quote tools | 40 | 0.0629 | 0.0630 | 0.1380 |
+| Keyword retrieval | 240 | 0.0116 | 0.0139 | 0.0175 |
+| Hybrid retrieval | 240 | 0.0663 | 0.0738 | 0.1469 |
+| Policy handler | 20 | 8.8258 | 8.7970 | 9.9290 |
+| Quote handler | 20 | 9.3342 | 9.3270 | 10.5180 |
+| Quote tools | 40 | 0.0626 | 0.0360 | 0.1570 |
 
 Measurements use a local Flask test client and seeded SQLite. Network transit and cold starts are outside the sample. The implementation makes no model calls, so provider tokens and cost are inapplicable.
 
