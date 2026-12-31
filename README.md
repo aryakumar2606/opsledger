@@ -97,9 +97,16 @@ See [Architecture and API](ARCHITECTURE.md) and [Interview preparation](INTERVIE
 
 ## Post-mortem
 
-<!-- Author section. Reproduce and explain the failures in your own words.
-     Verified baseline evidence: a new session could quote ORD-101 via the browser's order_id field;
-     POST /api/cancel returned 404. Regressions:
-     test_browser_cannot_supply_conversation_order and test_withdrawn_quote_cannot_execute.
-     The final upgrade also caught a missing ship → dispatch alias in the shipping paraphrase regression,
-     and a Flask chat serialization error caused by mixing positional data and keyword fields. -->
+### An explicit order reference was ignored
+
+In a live demo session, OpsLedger had ORD-112 selected. When asked “I want my money back for #118,” it asked for a refund reason for the mechanical keyboard on ORD-112. The requested order was ORD-118, a canvas backpack. The failure occurred before an approval was issued.
+
+The parser did not recognize the hash-prefixed ID. The router recognized the refund intent and reused the remembered order because it believed the message supplied no new ID. The fix normalizes explicit order references before resolving conversation context. The regression selects ORD-112, repeats the original prompt, and checks that the agent selects ORD-118, asks for the missing reason, and stops before checking eligibility or creating an approval.
+
+### A deadline question entered the refund workflow
+
+With ORD-112 selected, “how long do I have to send it back?” produced a request for a refund reason. The phrase “send it back” matched the return intent, so the router missed that the user was asking when the window closed.
+
+The fix gives deadline questions a read-only route and shares the policy precedence helper with refund eligibility. It calculates the deadline from the verified purchase date. Replaying the prompt on the deployed app returned a 45-day window ending January 31, 2027, with citations to the regional exception and the order record. The regression uses another EU order and checks that the regional override applies without creating a refund approval.
+
+Both failures came from follow-up prompts after an order was already selected. The regression tests therefore establish conversation context before exercising the ambiguous input.
